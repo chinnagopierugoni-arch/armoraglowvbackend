@@ -5,6 +5,7 @@ import { requireAdministrator, requireCustomer } from './access.js';
 
 const idPattern = /^[a-zA-Z0-9_-]{1,100}$/;
 const uuidPattern = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const COD_CONVENIENCE_FEE_PAISE = 600;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 function string(value, max, label, required = true) {
@@ -176,10 +177,12 @@ export async function createOrder(db, request) {
       };
     });
 
-    const totalPaise = priced.reduce(
+    const subtotalPaise = priced.reduce(
       (total, item) => total + item.unitPricePaise * item.quantity,
       0
     );
+    const convenienceFeePaise = paymentMethod === 'cod' ? COD_CONVENIENCE_FEE_PAISE : 0;
+    const totalPaise = subtotalPaise + convenienceFeePaise;
 
     for (const [index, snapshot] of products.entries()) {
       transaction.update(snapshot.ref, {
@@ -194,6 +197,8 @@ export async function createOrder(db, request) {
       items: priced,
       shippingAddress,
       customerSnapshot,
+      subtotalPaise,
+      convenienceFeePaise,
       totalPaise,
       status: 'pending',
       paymentStatus: 'pending',

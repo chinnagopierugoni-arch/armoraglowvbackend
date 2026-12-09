@@ -52,7 +52,9 @@ test('creates a COD order without requiring Cashfree credentials', async () => {
   assert.match(result.orderNumber, /^AG-[A-F0-9]{16}$/);
   assert.equal(createdOrder.paymentMethod, 'cod');
   assert.equal(createdOrder.paymentStatus, 'pending');
-  assert.equal(createdOrder.totalPaise, 14900);
+  assert.equal(createdOrder.subtotalPaise, 14900);
+  assert.equal(createdOrder.convenienceFeePaise, 600);
+  assert.equal(createdOrder.totalPaise, 15500);
 });
 
 test('uses the saved profile mobile for Cashfree when the delivery address phone is unusable', async () => {
@@ -107,6 +109,9 @@ test('uses the saved profile mobile for Cashfree when the delivery address phone
 
   assert.equal(createdOrder.shippingAddress.phone, '9876543210');
   assert.equal(createdOrder.customerSnapshot.phone, '9876543210');
+  assert.equal(createdOrder.subtotalPaise, 14900);
+  assert.equal(createdOrder.convenienceFeePaise, 0);
+  assert.equal(createdOrder.totalPaise, 14900);
 });
 
 test('prevents administrators from accepting an unpaid Cashfree order', async () => {

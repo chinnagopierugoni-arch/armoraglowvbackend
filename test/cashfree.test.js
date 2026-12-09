@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import {
-  cashfreeIdempotencyKey, createCashfreeOrder, getCashfreeConfig, handleCashfreeWebhook,
-  verifyAndMarkCashfreeOrderPaid, verifyCashfreeWebhookSignature,
+  cashfreeIdempotencyKey, createCashfreeOrder, createCashfreeUpiLinks, getCashfreeConfig,
+  handleCashfreeWebhook, verifyAndMarkCashfreeOrderPaid, verifyCashfreeWebhookSignature,
 } from '../services/cashfree.js';
 
 const config = getCashfreeConfig({
@@ -146,4 +146,69 @@ test('a signed success webhook still requires Cashfree to report the order as pa
 
   assert.equal(gatewayChecks, 1);
   assert.equal(orderData.paymentStatus, 'pending');
+});
+
+test('serves Cashfree mobile checkout launcher and return pages safely', async () => {
+  process.env.FIREBASE_PROJECT_ID ??= 'aromaglowv-d2670';
+  process.env.FRONTEND_URL ??= 'http://localhost:5173';
+  process.env.NODE_ENV = 'test';
+
+  const { default: app } = await import('../app.js');
+  const server = await new Promise(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const bad = await fetch(`${baseUrl}/pay/cashfree?session=<script>`);
+    assert.equal(bad.status, 400);
+
+    const page = await fetch(`${baseUrl}/pay/cashfree?session=session_valid_token_1234&env=production`);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.match(html, /sdk\.cashfree\.com\/js\/v3\/cashfree\.js/);
+    assert.match(html, /\/pay\/cashfree\.js/);
+
+    const js = await fetch(`${baseUrl}/pay/cashfree.js`);
+    assert.equal(js.status, 200);
+    assert.match(js.headers.get('content-type') ?? '', /javascript/);
+
+    const ret = await fetch(`${baseUrl}/pay/cashfree/return?payment_order=AG-0123456789ABCDEF`);
+    assert.equal(ret.status, 200);
+    assert.match(await ret.text(), /Order AG-0123456789ABCDEF/);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('extracts Cashfree per-app UPI intent links for exact checkout session', async () => {
+  const links = await createCashfreeUpiLinks(config, 'session_live_test_1', async (url, options) => {
+    assert.equal(url, 'https://sandbox.cashfree.com/pg/orders/sessions');
+    const body = JSON.parse(options.body);
+    assert.equal(body.payment_session_id, 'session_live_test_1');
+    assert.equal(body.payment_method.upi.channel, 'link');
+    return {
+      ok: true,
+      json: async () => ({
+        data: {
+          payload: {
+            gpay: 'tez://upi/pay?pa=merchant@cashfree&am=399.00',
+            phonepe: 'phonepe://pay?pa=merchant@cashfree&am=399.00',
+            paytm5: 'paytmmp://pay?pa=merchant@cashfree&am=399.00',
+            bhim: 'bhim://pay?pa=merchant@cashfree&am=399.00',
+            default: 'upi://pay?pa=merchant@cashfree&am=399.00',
+            web: 'https://payments.cashfree.com/order/demo',
+          },
+        },
+      }),
+    };
+  });
+  assert.deepEqual(links, {
+    gpay: 'tez://upi/pay?pa=merchant@cashfree&am=399.00',
+    phonepe: 'phonepe://pay?pa=merchant@cashfree&am=399.00',
+    paytm: 'paytmmp://pay?pa=merchant@cashfree&am=399.00',
+    bhim: 'bhim://pay?pa=merchant@cashfree&am=399.00',
+    default: 'upi://pay?pa=merchant@cashfree&am=399.00',
+    web: 'https://payments.cashfree.com/order/demo',
+  });
 });

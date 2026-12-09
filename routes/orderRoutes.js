@@ -4,7 +4,10 @@ import { db } from '../config/firebase.js';
 import { ApiError } from '../middleware/errorHandler.js';
 import { requireAuthenticatedUser } from '../middleware/auth.js';
 import {
-  createCashfreeOrder, getCashfreeConfig, verifyAndMarkCashfreeOrderPaid,
+  createCashfreeOrder,
+  createCashfreeUpiLinks,
+  getCashfreeConfig,
+  verifyAndMarkCashfreeOrderPaid,
 } from '../services/cashfree.js';
 
 const router = Router();
@@ -34,6 +37,8 @@ router.post('/', async (request, response, next) => {
           orderId: created.orderId,
           orderNumber: created.orderNumber,
           status: snapshot.get('status'),
+          subtotalPaise: snapshot.get('subtotalPaise') ?? snapshot.get('totalPaise'),
+          convenienceFeePaise: snapshot.get('convenienceFeePaise') ?? 600,
           totalPaise: snapshot.get('totalPaise'),
           paymentMethod: 'cod',
         },
@@ -45,7 +50,14 @@ router.post('/', async (request, response, next) => {
       throw new ApiError(400, 'Add a valid Indian mobile number to your profile or delivery address before paying.');
     }
     const frontendUrl = process.env.FRONTEND_URL?.trim().replace(/\/+$/, '');
-    if (!frontendUrl) throw new ApiError(503, 'The storefront return URL is not configured.', { expose: true });
+    const publicApiUrl = process.env.PUBLIC_API_URL?.trim().replace(/\/+$/, '');
+    const requestOrigin = request.get('host') ? `${request.protocol}://${request.get('host')}` : '';
+    const returnUrl = data.source === 'mobile' && (publicApiUrl || requestOrigin)
+      ? `${publicApiUrl || requestOrigin}/pay/cashfree/return?payment_order={order_id}`
+      : frontendUrl
+          ? `${frontendUrl}/?page=confirmation&payment_order={order_id}`
+          : '';
+    if (!returnUrl) throw new ApiError(503, 'The storefront return URL is not configured.', { expose: true });
     const paymentSessionId = await createCashfreeOrder(config, {
       orderNumber: created.orderNumber,
       totalPaise: snapshot.get('totalPaise'),
@@ -55,18 +67,27 @@ router.post('/', async (request, response, next) => {
         email: snapshot.get('customerSnapshot')?.email,
         phone,
       },
-      returnUrl: `${frontendUrl}/?page=confirmation&payment_order={order_id}`,
+      returnUrl,
     });
+    let upiLinks = null;
+    try {
+      upiLinks = await createCashfreeUpiLinks(config, paymentSessionId);
+    } catch {
+      // Fallback gracefully to Cashfree hosted web checkout when S2S UPI links aren't enabled.
+    }
     response.status(201).json({
       success: true,
       data: {
         orderId: created.orderId,
         orderNumber: created.orderNumber,
         status: snapshot.get('status'),
+        subtotalPaise: snapshot.get('subtotalPaise') ?? snapshot.get('totalPaise'),
+        convenienceFeePaise: 0,
         totalPaise: snapshot.get('totalPaise'),
         paymentMethod: 'cashfree',
         paymentSessionId,
         paymentEnvironment: config.environment,
+        ...(upiLinks ? { upiLinks } : {}),
       },
     });
   } catch (error) {

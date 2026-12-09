@@ -8,10 +8,10 @@ import { AtomicJsonWriter, readJsonSync } from '../utils/fileStore.js';
 
 const runtimeFallbackSecret = randomBytes(32).toString('hex');
 const SYNC_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const DEFAULT_SYNC_STORE_PATH =
-  process.env.NODE_ENV === 'test'
-    ? null
-    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.data/realtime-sync.json');
+const isNodeTest = Boolean(process.env.NODE_TEST_CONTEXT) || process.env.NODE_ENV === 'test';
+const DEFAULT_SYNC_STORE_PATH = isNodeTest
+  ? null
+  : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.data/realtime-sync.json');
 
 function syncSecret() {
   const configured = process.env.OTP_SESSION_SECRET?.trim() || process.env.APITXT_AUTH_KEY?.trim();

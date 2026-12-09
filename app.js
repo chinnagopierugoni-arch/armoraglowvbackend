@@ -7,6 +7,7 @@ import helmet from 'helmet';
 
 import adminRoutes from './routes/adminRoutes.js';
 import authRoutes from './routes/authRoutes.js';
+import cashfreePageRoutes from './routes/cashfreePageRoutes.js';
 import webhookRoutes from './routes/webhookRoutes.js';
 import customerRoutes from './routes/customerRoutes.js';
 import enquiryRoutes from './routes/enquiryRoutes.js';
@@ -160,6 +161,9 @@ app.use('/api/enquiries', publicApiLimit, enquiryRoutes);
 app.use('/api/customers', publicApiLimit, customerRoutes);
 app.use('/api/orders', customerApiLimit, orderRoutes);
 app.use('/api/admin', adminRoutes);
+
+// Hosted mobile Cashfree launcher & return landing page.
+app.use('/pay', publicApiLimit, cashfreePageRoutes);
 
 // Shiprocket tracking webhook.
 app.use('/api/webhooks', webhookRoutes);

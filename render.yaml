@@ -20,6 +20,14 @@ services:
         value: https://admin.aromaglowv.in
       - key: APITXT_CHANNEL
         value: sms
+      - key: CASHFREE_ENV
+        value: production
+      - key: PUBLIC_API_URL
+        value: https://aromaglowv-backend.onrender.com
+      - key: CASHFREE_APP_ID
+        sync: false
+      - key: CASHFREE_SECRET_KEY
+        sync: false
       - key: APITXT_AUTH_KEY
         sync: false
       - key: APITXT_APP_ID

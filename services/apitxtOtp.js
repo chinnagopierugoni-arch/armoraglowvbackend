@@ -10,10 +10,10 @@ const OTP_RATE_WINDOW_MS = 10 * 60 * 1000;
 const MAX_OTPS_PER_PHONE_WINDOW = 3;
 const MAX_VERIFY_ATTEMPTS = 5;
 const DEFAULT_APITXT_URL = 'https://apitxt.com/api/sendOTP';
-const DEFAULT_OTP_STORE_PATH =
-  process.env.NODE_ENV === 'test'
-    ? null
-    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.data/otp-state.json');
+const isNodeTest = Boolean(process.env.NODE_TEST_CONTEXT) || process.env.NODE_ENV === 'test';
+const DEFAULT_OTP_STORE_PATH = isNodeTest
+  ? null
+  : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.data/otp-state.json');
 
 /**
  * Normalizes a phone number into E.164 (`+...`) and APITxT digits (`91...` or international digits).
@@ -128,7 +128,7 @@ export class OtpAuthService {
     }
     const cutoff = currentTime - OTP_RATE_WINDOW_MS;
     for (const [phone, timestamps] of this.sendHistory.entries()) {
-      const recent = timestamps.filter(ts => ts > cutoff);
+      const recent = timestamps.filter(ts => ts > cutoff && ts <= currentTime);
       if (recent.length) {
         this.sendHistory.set(phone, recent);
       } else {

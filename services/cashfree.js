@@ -107,6 +107,35 @@ export async function createCashfreeOrder(config, {
   return payload.payment_session_id;
 }
 
+export async function createCashfreeUpiLinks(config, paymentSessionId, fetchImpl = globalThis.fetch) {
+  if (typeof paymentSessionId !== 'string' || !paymentSessionId.trim()) return null;
+  const payload = await cashfreeRequest(config, '/orders/sessions', {
+    method: 'POST',
+    body: JSON.stringify({
+      payment_session_id: paymentSessionId.trim(),
+      payment_method: {
+        upi: { channel: 'link' },
+      },
+    }),
+  }, fetchImpl);
+  const rawLinks = payload?.data?.payload;
+  if (!rawLinks || typeof rawLinks !== 'object' || Array.isArray(rawLinks)) {
+    return null;
+  }
+  const cleanUrl = value => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
+  const links = {
+    ...(cleanUrl(rawLinks.gpay) ? { gpay: cleanUrl(rawLinks.gpay) } : {}),
+    ...(cleanUrl(rawLinks.phonepe) ? { phonepe: cleanUrl(rawLinks.phonepe) } : {}),
+    ...((cleanUrl(rawLinks.paytm) || cleanUrl(rawLinks.paytm5))
+      ? { paytm: cleanUrl(rawLinks.paytm) || cleanUrl(rawLinks.paytm5) }
+      : {}),
+    ...(cleanUrl(rawLinks.bhim) ? { bhim: cleanUrl(rawLinks.bhim) } : {}),
+    ...(cleanUrl(rawLinks.default) ? { default: cleanUrl(rawLinks.default) } : {}),
+    ...(cleanUrl(rawLinks.web) ? { web: cleanUrl(rawLinks.web) } : {}),
+  };
+  return Object.keys(links).length ? links : null;
+}
+
 export function verifyCashfreeWebhookSignature(secretKey, timestamp, rawBody, signature) {
   if (!secretKey || !timestamp || !Buffer.isBuffer(rawBody) ||
       typeof signature !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(signature)) return false;
