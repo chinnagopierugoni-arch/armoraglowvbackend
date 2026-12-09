@@ -19,6 +19,10 @@ import {
   errorHandler,
   notFoundHandler,
 } from './middleware/errorHandler.js';
+import {
+  fetchPublicCatalogSnapshot,
+  storeRealtimeHub,
+} from './services/storeRealtimeSync.js';
 
 function configuredOrigins() {
   const configured = [
@@ -148,14 +152,84 @@ app.get('/healthz', (_request, response) => {
   });
 });
 
+app.get('/api/products/media/:mediaId', publicApiLimit, async (request, response) => {
+  try {
+    const { mediaId } = request.params;
+    if (!/^[a-zA-Z0-9_-]{1,100}$/.test(mediaId)) {
+      response.status(404).end();
+      return;
+    }
+    const { db } = await import('./config/firebase.js');
+    const doc = await db.collection('productMedia').doc(mediaId).get();
+    const base64 = doc.exists ? doc.get('base64') : null;
+    if (!base64 || typeof base64 !== 'string') {
+      response.status(404).end();
+      return;
+    }
+    const contentType = doc.get('contentType') || 'image/webp';
+    response.set({
+      'Content-Type': contentType,
+      'Cache-Control': 'public, max-age=86400',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    });
+    response.send(Buffer.from(base64, 'base64'));
+  } catch {
+    response.status(500).end();
+  }
+});
+
+app.get('/api/products/stream', async (request, response) => {
+  let db = null;
+  try {
+    ({ db } = await import('./config/firebase.js'));
+    storeRealtimeHub.startWatchers(db);
+  } catch {}
+
+  response.set({
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  response.flushHeaders?.();
+
+  const writeCatalog = payload => {
+    response.write(`event: catalog\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  if (db) {
+    const initial = await storeRealtimeHub.refreshAndBroadcastCatalog(db) ||
+      storeRealtimeHub.getCachedCatalog() || { products: [], categories: [], updatedAtMs: Date.now() };
+    writeCatalog(initial);
+  } else {
+    writeCatalog({ products: [], categories: [], updatedAtMs: Date.now() });
+  }
+
+  const unsubscribe = storeRealtimeHub.subscribePublicCatalog(writeCatalog);
+  const ping = setInterval(() => {
+    response.write(': ping\n\n');
+  }, 25_000);
+
+  request.on('close', () => {
+    clearInterval(ping);
+    unsubscribe();
+    response.end();
+  });
+});
+
 app.get('/api/products', publicApiLimit, async (_request, response) => {
   try {
     const { db } = await import('./config/firebase.js');
-    const snap = await db.collection('products').where('active', '==', true).limit(100).get();
-    const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-    response.json({ success: true, data });
+    storeRealtimeHub.startWatchers(db);
+    const snapshot = await fetchPublicCatalogSnapshot(db);
+    response.set('Cache-Control', 'no-store');
+    response.json({
+      success: true,
+      data: snapshot.products,
+      categories: snapshot.categories,
+    });
   } catch {
-    response.json({ success: true, data: [] });
+    response.json({ success: true, data: [], categories: [] });
   }
 });
 

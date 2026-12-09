@@ -15,6 +15,69 @@ export function createOtpHandlers(
   otpService = defaultOtpAuthService,
   syncHub = defaultSyncHub,
 ) {
+  async function provisionFirebaseCustomer(profile, key) {
+    if (!profile?.email) return { uid: null, customToken: null };
+    const auth = getAuth();
+    let firebaseUser;
+    try {
+      firebaseUser = await auth.getUserByEmail(profile.email);
+      await auth.updateUser(firebaseUser.uid, {
+        ...(profile.name ? { displayName: profile.name } : {}),
+      });
+    } catch (err) {
+      if (err?.code === 'auth/user-not-found') {
+        try {
+          firebaseUser = await auth.createUser({
+            email: profile.email,
+            ...(profile.name ? { displayName: profile.name } : {}),
+            ...(profile.phone ? { phoneNumber: profile.phone } : {}),
+          });
+        } catch (createErr) {
+          if (
+            createErr?.code === 'auth/phone-number-already-exists' ||
+            createErr?.code === 'auth/invalid-phone-number'
+          ) {
+            // Another account already owns that phone in Auth; still provision this user's UID cleanly.
+            firebaseUser = await auth.createUser({
+              email: profile.email,
+              ...(profile.name ? { displayName: profile.name } : {}),
+            });
+          } else {
+            throw createErr;
+          }
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    if (!firebaseUser?.uid) return { uid: null, customToken: null };
+
+    await db.collection('profiles').doc(firebaseUser.uid).set(
+      {
+        name: profile.name || 'AromaGlowv User',
+        ...(profile.age != null ? { age: profile.age } : {}),
+        email: profile.email,
+        phone: profile.phone || '',
+        phoneVerified: true,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+    const syncedState = key ? syncHub.getState(key) : null;
+    if (Array.isArray(syncedState?.addresses) && syncedState.addresses.length) {
+      const addrCollection = db.collection('profiles').doc(firebaseUser.uid).collection('addresses');
+      for (const addr of syncedState.addresses) {
+        if (addr && typeof addr.id === 'string' && addr.id.trim()) {
+          const { id: _id, ...addrFields } = addr;
+          await addrCollection.doc(addr.id).set(addrFields, { merge: true });
+        }
+      }
+    }
+    const customToken = await auth.createCustomToken(firebaseUser.uid);
+    return { uid: firebaseUser.uid, customToken };
+  }
+
   async function sendOtp(request, response, next) {
     try {
       const body = requireObjectBody(request.body);
@@ -67,39 +130,7 @@ export function createOtpHandlers(
             );
           });
 
-          const auth = getAuth();
-          let firebaseUser;
-          try {
-            firebaseUser = await auth.getUserByEmail(profile.email);
-            await auth.updateUser(firebaseUser.uid, {
-              ...(profile.name ? { displayName: profile.name } : {}),
-            });
-          } catch (err) {
-            if (err?.code === 'auth/user-not-found') {
-              firebaseUser = await auth.createUser({
-                email: profile.email,
-                ...(profile.name ? { displayName: profile.name } : {}),
-                phoneNumber: profile.phone,
-              });
-            } else {
-              throw err;
-            }
-          }
-
-          if (firebaseUser?.uid) {
-            await db.collection('profiles').doc(firebaseUser.uid).set(
-              {
-                name: profile.name,
-                ...(profile.age !== null ? { age: profile.age } : {}),
-                email: profile.email,
-                phone: profile.phone,
-                phoneVerified: true,
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true },
-            );
-            customToken = await auth.createCustomToken(firebaseUser.uid);
-          }
+          ({ customToken } = await provisionFirebaseCustomer(profile, key));
         } catch (err) {
           // Allow OTP verification to succeed when running locally without Firebase Admin credentials.
           if (process.env.NODE_ENV !== 'test') {
@@ -204,6 +235,33 @@ export function createOtpHandlers(
             { merge: true },
           );
         }
+        if ((patch.profile || Array.isArray(patch.addresses)) && identity.email) {
+          const authUser = await getAuth().getUserByEmail(identity.email).catch(() => null);
+          if (authUser?.uid) {
+            const profRef = db.collection('profiles').doc(authUser.uid);
+            if (patch.profile) {
+              await profRef.set(
+                {
+                  name: patch.profile.name || 'AromaGlowv User',
+                  ...(Number.isInteger(patch.profile.age) ? { age: patch.profile.age } : {}),
+                  email: identity.email,
+                  phone: patch.profile.phone || '',
+                  phoneVerified: true,
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true },
+              );
+            }
+            if (Array.isArray(patch.addresses)) {
+              for (const addr of patch.addresses) {
+                if (addr && typeof addr.id === 'string' && addr.id.trim()) {
+                  const { id: _id, ...addrFields } = addr;
+                  await profRef.collection('addresses').doc(addr.id).set(addrFields, { merge: true });
+                }
+              }
+            }
+          }
+        }
       } catch {
         // Non-fatal when running without Firebase Admin credentials.
       }
@@ -249,9 +307,40 @@ export function createOtpHandlers(
     });
   }
 
-  return { sendOtp, verifyOtp, getSyncedState, pushSyncedState, streamAccountSync };
+  async function issueFirebaseToken(request, response, next) {
+    try {
+      const identity = verifySyncBearer(request.get('Authorization'));
+      try {
+        const snap = await db.collection('accountSyncStates').doc(identity.accountKey).get();
+        if (snap.exists) {
+          syncHub.seedState(identity.accountKey, snap.data());
+        }
+      } catch {
+        // Non-fatal fallback to in-memory hub.
+      }
+      const state = syncHub.getState(identity.accountKey);
+      const profile = {
+        name: state.profile?.name || '',
+        age: state.profile?.age ?? null,
+        email: state.profile?.email || identity.email || '',
+        phone: state.profile?.phone || identity.phone || '',
+      };
+      if (!profile.email) {
+        throw new ApiError(400, 'Verified account email is required to connect to checkout.');
+      }
+      const { uid, customToken } = await provisionFirebaseCustomer(profile, identity.accountKey);
+      if (!customToken) {
+        throw new ApiError(503, 'Could not issue checkout session token right now.', { expose: true });
+      }
+      response.json({ success: true, data: { uid, customToken } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  return { sendOtp, verifyOtp, issueFirebaseToken, getSyncedState, pushSyncedState, streamAccountSync };
 }
 
-export const { sendOtp, verifyOtp, getSyncedState, pushSyncedState, streamAccountSync } =
+export const { sendOtp, verifyOtp, issueFirebaseToken, getSyncedState, pushSyncedState, streamAccountSync } =
   createOtpHandlers();
 

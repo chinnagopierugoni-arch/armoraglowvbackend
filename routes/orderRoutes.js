@@ -9,9 +9,37 @@ import {
   getCashfreeConfig,
   verifyAndMarkCashfreeOrderPaid,
 } from '../services/cashfree.js';
+import { storeRealtimeHub } from '../services/storeRealtimeSync.js';
 
 const router = Router();
 router.use(requireAuthenticatedUser());
+
+router.get('/', async (request, response, next) => {
+  try {
+    const snap = await db
+      .collection('orders')
+      .where('customerId', '==', request.authenticatedUser.uid)
+      .limit(50)
+      .get();
+    const list = snap.docs
+      .map(doc => {
+        const { signature: _signature, ...order } = doc.data() ?? {};
+        const createdMs = order.createdAt?.toMillis?.() ?? 0;
+        return {
+          id: doc.id,
+          ...order,
+          createdAt: order.createdAt?.toDate?.().toISOString() ?? null,
+          _createdMs: createdMs,
+          history: Array.isArray(order.history) ? order.history : [],
+        };
+      })
+      .sort((a, b) => b._createdMs - a._createdMs)
+      .map(({ _createdMs, ...rest }) => rest);
+    response.json({ success: true, data: list });
+  } catch (error) {
+    next(error);
+  }
+});
 
 router.post('/', async (request, response, next) => {
   try {
@@ -26,6 +54,7 @@ router.post('/', async (request, response, next) => {
       token: request.authenticatedUser.token,
     };
     const created = await createOrder(db, { auth, data });
+    storeRealtimeHub.notifyOrdersChanged({ orderNumber: created.orderNumber });
     const snapshot = await db.collection('orders').doc(created.orderId).get();
     if (!snapshot.exists || snapshot.get('customerId') !== auth.uid) {
       throw new ApiError(500, 'The order could not be retrieved after checkout.');
@@ -110,6 +139,9 @@ router.get('/payment-status/:orderNumber', async (request, response, next) => {
       throw new ApiError(404, 'Order not found.');
     }
     const paymentStatus = await verifyAndMarkCashfreeOrderPaid(db, snapshot, getCashfreeConfig());
+    if (paymentStatus === 'paid') {
+      storeRealtimeHub.notifyOrdersChanged({ orderNumber });
+    }
     response.json({ success: true, data: { orderNumber, paymentStatus } });
   } catch (error) {
     next(error);

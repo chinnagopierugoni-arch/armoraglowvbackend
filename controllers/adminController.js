@@ -9,6 +9,7 @@ import {
 import { ApiError } from '../middleware/errorHandler.js';
 import { db } from '../config/firebase.js';
 import { auth } from '../config/firebaseAuth.js';
+import { storeRealtimeHub } from '../services/storeRealtimeSync.js';
 import {
   getAdminDashboard,
   assignShiprocketAwbForAdmin,
@@ -91,8 +92,24 @@ const operations = {
   createProduct: request => addProduct(db, domainRequest(request)),
 };
 
+const CATALOG_MUTATING_OPS = new Set([
+  'saveAdminCategory',
+  'setAdminProductAvailability',
+  'setAdminInventory',
+  'createProduct',
+]);
+
+const ORDER_MUTATING_OPS = new Set([
+  'acceptOrder',
+  'changeOrderStatus',
+  'createShiprocketOrder',
+  'assignShiprocketAwb',
+  'generateShiprocketLabel',
+]);
+
 export async function runAdminOperation(request, response, next) {
-  const operation = operations[request.params.operation];
+  const operationName = request.params.operation;
+  const operation = operations[operationName];
 
   if (!operation) {
     next(new ApiError(404, 'Admin operation not found.'));
@@ -101,6 +118,12 @@ export async function runAdminOperation(request, response, next) {
 
   try {
     const data = await operation(request);
+    if (CATALOG_MUTATING_OPS.has(operationName)) {
+      storeRealtimeHub.notifyCatalogChanged(db);
+    }
+    if (ORDER_MUTATING_OPS.has(operationName)) {
+      storeRealtimeHub.notifyOrdersChanged({ orderId: request.body?.orderId });
+    }
     response.json({ success: true, data });
   } catch (error) {
     next(error);

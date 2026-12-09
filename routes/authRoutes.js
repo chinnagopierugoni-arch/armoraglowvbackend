@@ -2,6 +2,7 @@ import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import {
   getSyncedState,
+  issueFirebaseToken,
   pushSyncedState,
   sendOtp,
   streamAccountSync,
@@ -26,6 +27,7 @@ const otpRequestLimit = rateLimit({
 router.post('/request-otp', otpRequestLimit, sendOtp);
 router.post('/send-otp', otpRequestLimit, sendOtp);
 router.post('/verify-otp', otpRequestLimit, verifyOtp);
+router.post('/firebase-token', issueFirebaseToken);
 router.get('/sync', getSyncedState);
 router.post('/sync', pushSyncedState);
 router.get('/stream', streamAccountSync);
