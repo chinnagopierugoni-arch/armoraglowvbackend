@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: aromaglowv-backend
+    runtime: node
+    plan: free
+    rootDir: .
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "5000"
+      - key: FIREBASE_PROJECT_ID
+        value: aromaglowv-d2670
+      - key: FRONTEND_URL
+        value: https://aromaglowv.in
+      - key: ADMIN_FRONTEND_URL
+        value: https://admin.aromaglowv.in
+      - key: APITXT_CHANNEL
+        value: sms
+      - key: APITXT_AUTH_KEY
+        sync: false
+      - key: APITXT_APP_ID
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON_BASE64
+        sync: false

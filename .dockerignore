@@ -1,0 +1,7 @@
+node_modules/
+.env
+.env.*
+!.env.example
+test/
+cnn_model/cnn_model/datasets/
+.git/

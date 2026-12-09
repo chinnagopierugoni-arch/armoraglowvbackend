@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+checkpoints/
+outputs/
+logs/
+datasets/raw/
+datasets/processed/
+/datasets/metadata/master_metadata.csv
+/datasets/metadata/master_metadata_clean.csv
+.ipynb_checkpoints/
