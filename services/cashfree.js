@@ -123,14 +123,18 @@ export async function createCashfreeUpiLinks(config, paymentSessionId, fetchImpl
     return null;
   }
   const cleanUrl = value => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
+  const defaultUpi = cleanUrl(rawLinks.default);
+  const queryTail = defaultUpi && defaultUpi.startsWith('upi://pay?')
+    ? defaultUpi.slice('upi://pay?'.length)
+    : '';
   const links = {
-    ...(cleanUrl(rawLinks.gpay) ? { gpay: cleanUrl(rawLinks.gpay) } : {}),
-    ...(cleanUrl(rawLinks.phonepe) ? { phonepe: cleanUrl(rawLinks.phonepe) } : {}),
+    ...(cleanUrl(rawLinks.gpay) ? { gpay: cleanUrl(rawLinks.gpay) } : (queryTail ? { gpay: `tez://upi/pay?${queryTail}` } : {})),
+    ...(cleanUrl(rawLinks.phonepe) ? { phonepe: cleanUrl(rawLinks.phonepe) } : (queryTail ? { phonepe: `phonepe://pay?${queryTail}` } : {})),
     ...((cleanUrl(rawLinks.paytm) || cleanUrl(rawLinks.paytm5))
       ? { paytm: cleanUrl(rawLinks.paytm) || cleanUrl(rawLinks.paytm5) }
-      : {}),
-    ...(cleanUrl(rawLinks.bhim) ? { bhim: cleanUrl(rawLinks.bhim) } : {}),
-    ...(cleanUrl(rawLinks.default) ? { default: cleanUrl(rawLinks.default) } : {}),
+      : (queryTail ? { paytm: `paytmmp://pay?${queryTail}` } : {})),
+    ...(cleanUrl(rawLinks.bhim) ? { bhim: cleanUrl(rawLinks.bhim) } : (queryTail ? { bhim: `bhim://pay?${queryTail}` } : {})),
+    ...(defaultUpi ? { default: defaultUpi } : {}),
     ...(cleanUrl(rawLinks.web) ? { web: cleanUrl(rawLinks.web) } : {}),
   };
   return Object.keys(links).length ? links : null;

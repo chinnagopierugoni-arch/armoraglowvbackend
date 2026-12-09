@@ -131,6 +131,7 @@ export class RealtimeAccountSyncHub {
       addresses: [],
       orders: [],
       progressEntries: [],
+      profilePhotoBase64: null,
     };
   }
 
@@ -155,6 +156,11 @@ export class RealtimeAccountSyncHub {
       progressEntries: Array.isArray(remoteData.progressEntries)
         ? remoteData.progressEntries
         : prev.progressEntries,
+      profilePhotoBase64: remoteData.profilePhotoBase64 === null
+        ? null
+        : (typeof remoteData.profilePhotoBase64 === 'string'
+            ? remoteData.profilePhotoBase64
+            : prev.profilePhotoBase64),
     };
     this.accounts.set(accountKey, seeded);
     this._persist();
@@ -193,6 +199,13 @@ export class RealtimeAccountSyncHub {
         ? mergeById(prev.orders, patch.orders, [], 50)
         : prev.orders,
       progressEntries: nextProgress,
+      profilePhotoBase64: patch.profilePhotoBase64 === null
+        ? null
+        : (typeof patch.profilePhotoBase64 === 'string' &&
+            patch.profilePhotoBase64.length > 0 &&
+            patch.profilePhotoBase64.length <= 180000
+            ? patch.profilePhotoBase64
+            : prev.profilePhotoBase64),
     };
     this.accounts.set(accountKey, next);
     this._persist();

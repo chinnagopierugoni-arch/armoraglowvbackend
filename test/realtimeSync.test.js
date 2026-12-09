@@ -70,6 +70,41 @@ test('realtime sync rejects unauthenticated requests and pushes SSE updates on /
     assert.equal(phoneBJson.data.reports.length, 1);
     assert.equal(phoneBJson.data.reports[0].id, 'rep-1');
 
+    // Profile photo persists until explicitly deleted with null.
+    const avatarPush = await fetch(`${baseUrl}/auth/sync`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        clientId: 'phone-a',
+        profilePhotoBase64: 'AQIDBA==',
+      }),
+    });
+    assert.equal(avatarPush.status, 200);
+    assert.equal((await avatarPush.json()).data.profilePhotoBase64, 'AQIDBA==');
+
+    const keepAvatar = await fetch(`${baseUrl}/auth/sync`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ clientId: 'phone-b', reports: [] }),
+    });
+    assert.equal((await keepAvatar.json()).data.profilePhotoBase64, 'AQIDBA==');
+
+    const deleteAvatar = await fetch(`${baseUrl}/auth/sync`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ clientId: 'phone-a', profilePhotoBase64: null }),
+    });
+    assert.equal((await deleteAvatar.json()).data.profilePhotoBase64, null);
+
     let sseText = '';
     while (!sseText.includes('event: sync')) {
       const chunk = await reader.read();

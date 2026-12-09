@@ -182,6 +182,15 @@ export function createOtpHandlers(
       if (Array.isArray(body.progressEntries)) {
         patch.progressEntries = body.progressEntries;
       }
+      if (body.profilePhotoBase64 === null) {
+        patch.profilePhotoBase64 = null;
+      } else if (
+        typeof body.profilePhotoBase64 === 'string' &&
+        body.profilePhotoBase64.trim().length > 0 &&
+        body.profilePhotoBase64.length <= 180000
+      ) {
+        patch.profilePhotoBase64 = body.profilePhotoBase64.trim();
+      }
 
       const updated = syncHub.updateState(identity.accountKey, patch, { clientId });
       try {

@@ -72,8 +72,10 @@ router.post('/', async (request, response, next) => {
     let upiLinks = null;
     try {
       upiLinks = await createCashfreeUpiLinks(config, paymentSessionId);
-    } catch {
-      // Fallback gracefully to Cashfree hosted web checkout when S2S UPI links aren't enabled.
+    } catch (err) {
+      if (process.env.NODE_ENV !== 'test') {
+        console.warn('Cashfree UPI link fetch fallback:', err?.message ?? err);
+      }
     }
     response.status(201).json({
       success: true,

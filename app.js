@@ -120,6 +120,10 @@ app.use(
   paymentRoutes
 );
 
+// Auth & sync endpoints accept up to 256kb so synced avatars fit cleanly.
+app.use('/auth', authAndSyncLimit, express.json({ limit: '256kb', strict: true }), authRoutes);
+app.use('/api/auth', authAndSyncLimit, express.json({ limit: '256kb', strict: true }), authRoutes);
+
 // Parse JSON for the remaining API routes.
 app.use(express.json({ limit: '16kb', strict: true }));
 
@@ -155,8 +159,6 @@ app.get('/api/products', publicApiLimit, async (_request, response) => {
   }
 });
 
-app.use('/auth', authAndSyncLimit, authRoutes);
-app.use('/api/auth', authAndSyncLimit, authRoutes);
 app.use('/api/enquiries', publicApiLimit, enquiryRoutes);
 app.use('/api/customers', publicApiLimit, customerRoutes);
 app.use('/api/orders', customerApiLimit, orderRoutes);

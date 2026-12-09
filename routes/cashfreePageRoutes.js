@@ -11,6 +11,10 @@ function setCheckoutCsp(response) {
       "script-src 'self' https://sdk.cashfree.com https://*.cashfree.com; " +
       'connect-src https://*.cashfree.com; ' +
       'frame-src https://sdk.cashfree.com https://*.cashfree.com; ' +
+      'child-src https://sdk.cashfree.com https://*.cashfree.com blob:; ' +
+      "img-src 'self' https://*.cashfree.com data: blob:; " +
+      "font-src 'self' https://*.cashfree.com data:; " +
+      "form-action 'self' https://*.cashfree.com upi: phonepe: tez: paytmmp: bhim:; " +
       "style-src 'self' 'unsafe-inline';",
   );
 }
