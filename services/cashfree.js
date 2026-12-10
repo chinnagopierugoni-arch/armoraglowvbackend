@@ -205,6 +205,132 @@ export async function verifyAndMarkCashfreeOrderPaid(db, orderSnapshot, config, 
   return 'paid';
 }
 
+export async function createCashfreeRefund(
+  db,
+  orderSnapshot,
+  config,
+  { reason = 'Order cancelled by customer', fetchImpl = globalThis.fetch } = {},
+) {
+  const orderNumber = orderSnapshot.get('orderNumber');
+  const totalPaise = orderSnapshot.get('totalPaise');
+  const paymentStatus = orderSnapshot.get('paymentStatus');
+  const paymentMethod = orderSnapshot.get('paymentMethod');
+
+  if (paymentMethod !== 'cashfree' || paymentStatus !== 'paid') {
+    return { refundStatus: 'not_required' };
+  }
+
+  const existingRefundStatus = orderSnapshot.get('refundStatus');
+  const existingRefundId = orderSnapshot.get('refundId');
+  if (
+    (existingRefundStatus === 'initiated' || existingRefundStatus === 'refunded' || existingRefundStatus === 'processing') &&
+    typeof existingRefundId === 'string' &&
+    existingRefundId.trim()
+  ) {
+    return {
+      refundStatus: existingRefundStatus,
+      refundId: existingRefundId,
+      refundArn: orderSnapshot.get('refundArn') ?? null,
+    };
+  }
+
+  if (typeof orderNumber !== 'string' || !Number.isSafeInteger(totalPaise) || totalPaise <= 0) {
+    throw new ApiError(409, 'This order is not eligible for a Cashfree refund.');
+  }
+
+  const refundId = `RF_${orderNumber.replace(/[^A-Za-z0-9]/g, '')}`;
+  const cleanNote = String(reason || 'Order refund').trim().slice(0, 240);
+
+  let payload;
+  try {
+    payload = await cashfreeRequest(
+      config,
+      `/orders/${encodeURIComponent(orderNumber)}/refunds`,
+      {
+        method: 'POST',
+        headers: { 'x-idempotency-key': cashfreeIdempotencyKey(`refund:${orderNumber}`) },
+        body: JSON.stringify({
+          refund_amount: Number((totalPaise / 100).toFixed(2)),
+          refund_id: refundId,
+          refund_note: cleanNote,
+          refund_speed: 'STANDARD',
+        }),
+      },
+      fetchImpl,
+    );
+  } catch (err) {
+    await orderSnapshot.ref.update({
+      refundStatus: 'failed',
+      refundNote: cleanNote,
+      refundUpdatedAt: FieldValue.serverTimestamp(),
+    });
+    throw err;
+  }
+
+  const mappedStatus = mapCashfreeRefundStatus(payload?.refund_status);
+  const update = {
+    refundStatus: mappedStatus,
+    refundId: payload?.refund_id || refundId,
+    cfRefundId: payload?.cf_refund_id ? String(payload.cf_refund_id) : null,
+    refundArn: payload?.refund_arn || null,
+    refundAmountPaise: totalPaise,
+    refundNote: cleanNote,
+    refundUpdatedAt: FieldValue.serverTimestamp(),
+    ...(mappedStatus === 'refunded' ? { refundedAt: FieldValue.serverTimestamp() } : {}),
+  };
+  await orderSnapshot.ref.update(update);
+  return {
+    refundStatus: mappedStatus,
+    refundId: update.refundId,
+    cfRefundId: update.cfRefundId,
+    refundArn: update.refundArn,
+  };
+}
+
+export function mapCashfreeRefundStatus(rawStatus) {
+  switch (String(rawStatus ?? '').trim().toUpperCase()) {
+    case 'SUCCESS':
+      return 'refunded';
+    case 'PENDING':
+      return 'processing';
+    case 'ONHOLD':
+      return 'onhold';
+    case 'CANCELLED':
+    case 'FAILED':
+      return 'failed';
+    default:
+      return 'initiated';
+  }
+}
+
+export async function refreshCashfreeRefundStatus(
+  db,
+  orderSnapshot,
+  config,
+  fetchImpl = globalThis.fetch,
+) {
+  const orderNumber = orderSnapshot.get('orderNumber');
+  const refundId = orderSnapshot.get('refundId');
+  if (typeof orderNumber !== 'string' || typeof refundId !== 'string' || !refundId.trim()) {
+    return orderSnapshot.get('refundStatus') ?? 'pending';
+  }
+  const payload = await cashfreeRequest(
+    config,
+    `/orders/${encodeURIComponent(orderNumber)}/refunds/${encodeURIComponent(refundId.trim())}`,
+    {},
+    fetchImpl,
+  );
+  const mappedStatus = mapCashfreeRefundStatus(payload?.refund_status);
+  await orderSnapshot.ref.update({
+    refundStatus: mappedStatus,
+    cfRefundId: payload?.cf_refund_id ? String(payload.cf_refund_id) : (orderSnapshot.get('cfRefundId') ?? null),
+    refundArn: payload?.refund_arn || orderSnapshot.get('refundArn') || null,
+    refundUpdatedAt: FieldValue.serverTimestamp(),
+    ...(mappedStatus === 'refunded' ? { refundedAt: FieldValue.serverTimestamp() } : {}),
+  });
+  return mappedStatus;
+}
+
 export async function handleCashfreeWebhook(db, config, headers, rawBody, fetchImpl = globalThis.fetch) {
   const timestamp = headers['x-webhook-timestamp'];
   const signature = headers['x-webhook-signature'];
@@ -218,16 +344,35 @@ export async function handleCashfreeWebhook(db, config, headers, rawBody, fetchI
     throw new ApiError(400, 'Invalid Cashfree webhook body.');
   }
 
+  if (event?.type === 'REFUND_STATUS_WEBHOOK' && event?.data?.refund) {
+    const refund = event.data.refund;
+    const orderNumber = refund?.order_id;
+    if (typeof orderNumber !== 'string' || !orderNumber.trim()) return { customerId: null };
+    const orderSnapshot = await findOrderByNumber(db, orderNumber.trim());
+    if (!orderSnapshot) return { customerId: null };
+    const mappedStatus = mapCashfreeRefundStatus(refund.refund_status);
+    await orderSnapshot.ref.update({
+      refundStatus: mappedStatus,
+      ...(refund.refund_id ? { refundId: String(refund.refund_id) } : {}),
+      ...(refund.cf_refund_id ? { cfRefundId: String(refund.cf_refund_id) } : {}),
+      ...(refund.refund_arn ? { refundArn: String(refund.refund_arn) } : {}),
+      refundUpdatedAt: FieldValue.serverTimestamp(),
+      ...(mappedStatus === 'refunded' ? { refundedAt: FieldValue.serverTimestamp() } : {}),
+    });
+    return { customerId: orderSnapshot.get('customerId') ?? null, orderNumber };
+  }
+
   const payment = event?.data?.payment;
   const order = event?.data?.order;
   if (payment?.payment_status !== 'SUCCESS' ||
       typeof order?.order_id !== 'string' ||
-      order.order_currency !== 'INR') return;
+      order.order_currency !== 'INR') return { customerId: null };
 
   const orderSnapshot = await findOrderByNumber(db, order.order_id);
-  if (!orderSnapshot) return;
+  if (!orderSnapshot) return { customerId: null };
   if (amountToPaise(order.order_amount) !== orderSnapshot.get('totalPaise')) {
     throw new ApiError(409, 'Cashfree webhook order amount does not match.');
   }
   await verifyAndMarkCashfreeOrderPaid(db, orderSnapshot, config, fetchImpl);
+  return { customerId: orderSnapshot.get('customerId') ?? null, orderNumber: order.order_id };
 }

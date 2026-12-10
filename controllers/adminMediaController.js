@@ -102,6 +102,7 @@ export async function saveProductWithImage(request, response, next) {
     const saved = await saveAdminProduct(db, domainRequest(request, data));
     saveCommitted = true;
     storeRealtimeHub.notifyCatalogChanged(db);
+    storeRealtimeHub.notifyNotificationsChanged({ productId: saved.id });
     const nextPublicId = data.imagePublicId ?? null;
     const imageCleanupPending = previousPublicId && previousPublicId !== nextPublicId
       ? await removeOrQueueImage(db, previousPublicId, 'upload', 'product-image-replaced')

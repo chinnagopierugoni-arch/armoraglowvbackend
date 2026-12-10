@@ -1,6 +1,10 @@
 
 import { FieldValue } from '../functions/shared/firebaseAdmin.js';
 import {
+  createCashfreeRefund,
+  getCashfreeConfig,
+} from '../services/cashfree.js';
+import {
   testShiprocketConnection,
   checkCourierServiceability,
   calculateShippingRates,
@@ -11,6 +15,7 @@ import { db } from '../config/firebase.js';
 import { auth } from '../config/firebaseAuth.js';
 import { storeRealtimeHub } from '../services/storeRealtimeSync.js';
 import {
+  acknowledgeAdminNotification,
   getAdminDashboard,
   assignShiprocketAwbForAdmin,
   createShiprocketOrderForAdmin,
@@ -23,6 +28,7 @@ import {
   listAdminOrders,
   listAdminProducts,
   listAdminEnquiries,
+  listAdminNotifications,
   saveAdminCategory,
   setAdminInventory,
   setAdminProductAvailability,
@@ -70,6 +76,8 @@ const operations = {
     }),
 
   getAdminDashboard: request => getAdminDashboard(db, domainRequest(request)),
+  listAdminNotifications: request => listAdminNotifications(db, domainRequest(request)),
+  acknowledgeAdminNotification: request => acknowledgeAdminNotification(db, domainRequest(request)),
   listAdminProducts: request => listAdminProducts(db, domainRequest(request)),
   listAdminCategories: request => listAdminCategories(db, domainRequest(request)),
   saveAdminCategory: request => saveAdminCategory(db, domainRequest(request)),
@@ -88,7 +96,35 @@ const operations = {
   setAdminCouponStatus: request => setAdminCouponStatus(db, domainRequest(request)),
   listAdminOrders: request => listAdminOrders(db, domainRequest(request)),
   acceptOrder: request => updateOrderStatus(db, domainRequest(request), 'accepted'),
-  changeOrderStatus: request => updateOrderStatus(db, domainRequest(request)),
+  changeOrderStatus: async request => {
+    const res = await updateOrderStatus(db, domainRequest(request));
+    if (request.body?.status === 'returned' && request.body?.orderId) {
+      const snap = await db.collection('orders').doc(request.body.orderId).get();
+      if (snap.exists && snap.get('paymentMethod') === 'cashfree' && snap.get('paymentStatus') === 'paid') {
+        try {
+          await createCashfreeRefund(db, snap, getCashfreeConfig(), {
+            reason: request.body?.reason || 'Order returned',
+          });
+        } catch (err) {
+          if (process.env.NODE_ENV !== 'test') {
+            console.warn('Return refund initiation deferred:', err?.message ?? err);
+          }
+        }
+      }
+    }
+    return res;
+  },
+  processOrderRefund: async request => {
+    const orderId = request.body?.orderId;
+    if (typeof orderId !== 'string' || !/^[a-f0-9]{64}$/.test(orderId)) {
+      throw new ApiError(400, 'Invalid order ID.');
+    }
+    const snap = await db.collection('orders').doc(orderId).get();
+    if (!snap.exists) throw new ApiError(404, 'Order not found.');
+    return createCashfreeRefund(db, snap, getCashfreeConfig(), {
+      reason: request.body?.reason || snap.get('cancellationReason') || snap.get('returnRequest')?.reason || 'Order refund',
+    });
+  },
   createProduct: request => addProduct(db, domainRequest(request)),
 };
 
@@ -102,9 +138,15 @@ const CATALOG_MUTATING_OPS = new Set([
 const ORDER_MUTATING_OPS = new Set([
   'acceptOrder',
   'changeOrderStatus',
+  'processOrderRefund',
   'createShiprocketOrder',
   'assignShiprocketAwb',
   'generateShiprocketLabel',
+]);
+
+const NOTIFICATION_MUTATING_OPS = new Set([
+  'setAdminInventory',
+  'acknowledgeAdminNotification',
 ]);
 
 export async function runAdminOperation(request, response, next) {
@@ -121,9 +163,19 @@ export async function runAdminOperation(request, response, next) {
     if (CATALOG_MUTATING_OPS.has(operationName)) {
       storeRealtimeHub.notifyCatalogChanged(db);
     }
+    if (NOTIFICATION_MUTATING_OPS.has(operationName)) {
+      storeRealtimeHub.notifyNotificationsChanged({ operation: operationName });
+    }
     if (ORDER_MUTATING_OPS.has(operationName)) {
       const orderId = request.body?.orderId ?? data?.orderId;
       storeRealtimeHub.notifyOrdersChanged({ orderId });
+      if (
+        operationName === 'changeOrderStatus' &&
+        ['rejected', 'cancelled', 'returned'].includes(request.body?.status)
+      ) {
+        storeRealtimeHub.notifyCatalogChanged(db);
+        storeRealtimeHub.notifyNotificationsChanged({ orderId, status: request.body.status });
+      }
       if (typeof orderId === 'string' && orderId) {
         db.collection('orders').doc(orderId).get().then(snap => {
           const cid = snap.exists ? snap.get('customerId') : null;

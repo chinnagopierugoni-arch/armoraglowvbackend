@@ -208,6 +208,22 @@ export class StoreRealtimeHub {
     }, 80);
   }
 
+  notifyNotificationsChanged(meta = {}) {
+    this.emitter.emit('admin:update', {
+      topic: 'notifications',
+      ...meta,
+      updatedAtMs: Date.now(),
+    });
+  }
+
+  notifyOutOfStock({ orderNumber, products = [] } = {}) {
+    this.notifyNotificationsChanged({
+      type: 'out_of_stock',
+      orderNumber: orderNumber ?? null,
+      products,
+    });
+  }
+
   startWatchers(db) {
     if (isNodeTest || this._watching || !db || typeof db.collection !== 'function') return;
     this._db = db;
@@ -279,7 +295,18 @@ export class StoreRealtimeHub {
             },
           );
 
-        this._unsubs = [unsubProducts, unsubCategories, unsubOrders];
+        const unsubNotifications = db
+          .collection('adminNotifications')
+          .limit(50)
+          .onSnapshot(
+            snapshot => {
+              if (!snapshot) return;
+              this.notifyNotificationsChanged({ source: 'firestore' });
+            },
+            () => {},
+          );
+
+        this._unsubs = [unsubProducts, unsubCategories, unsubOrders, unsubNotifications];
       } catch {
         this._watching = false;
       }

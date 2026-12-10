@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import {
-  cashfreeIdempotencyKey, createCashfreeOrder, createCashfreeUpiLinks, getCashfreeConfig,
-  handleCashfreeWebhook, verifyAndMarkCashfreeOrderPaid, verifyCashfreeWebhookSignature,
+  cashfreeIdempotencyKey, createCashfreeOrder, createCashfreeRefund,
+  createCashfreeUpiLinks, getCashfreeConfig, handleCashfreeWebhook,
+  refreshCashfreeRefundStatus, verifyAndMarkCashfreeOrderPaid, verifyCashfreeWebhookSignature,
 } from '../services/cashfree.js';
 
 const config = getCashfreeConfig({
@@ -211,4 +212,66 @@ test('extracts Cashfree per-app UPI intent links for exact checkout session', as
     default: 'upi://pay?pa=merchant@cashfree&am=399.00',
     web: 'https://payments.cashfree.com/order/demo',
   });
+});
+
+test('initiates automatic Cashfree refund on paid order and handles REFUND_STATUS_WEBHOOK', async () => {
+  const orderData = {
+    orderNumber: 'AG-0123456789ABCDEF',
+    customerId: 'cust-1',
+    totalPaise: 39900,
+    paymentMethod: 'cashfree',
+    paymentStatus: 'paid',
+    refundStatus: 'pending',
+  };
+  const orderSnapshot = {
+    ref: {
+      async update(values) {
+        Object.assign(orderData, values);
+      },
+    },
+    get: key => orderData[key],
+  };
+
+  const refundResult = await createCashfreeRefund(
+    {},
+    orderSnapshot,
+    config,
+    {
+      reason: 'Customer cancelled',
+      fetchImpl: async (url, options) => {
+        assert.equal(url, 'https://sandbox.cashfree.com/pg/orders/AG-0123456789ABCDEF/refunds');
+        const body = JSON.parse(options.body);
+        assert.equal(body.refund_amount, 399);
+        assert.equal(body.refund_id, 'RF_AG0123456789ABCDEF');
+        return {
+          ok: true,
+          json: async () => ({
+            cf_refund_id: 'cf-ref-101',
+            refund_id: 'RF_AG0123456789ABCDEF',
+            refund_status: 'PENDING',
+          }),
+        };
+      },
+    },
+  );
+
+  assert.equal(refundResult.refundStatus, 'processing');
+  assert.equal(orderData.refundId, 'RF_AG0123456789ABCDEF');
+  assert.equal(orderData.cfRefundId, 'cf-ref-101');
+
+  const statusAfterPoll = await refreshCashfreeRefundStatus({}, orderSnapshot, config, async url => {
+    assert.equal(url, 'https://sandbox.cashfree.com/pg/orders/AG-0123456789ABCDEF/refunds/RF_AG0123456789ABCDEF');
+    return {
+      ok: true,
+      json: async () => ({
+        cf_refund_id: 'cf-ref-101',
+        refund_id: 'RF_AG0123456789ABCDEF',
+        refund_status: 'SUCCESS',
+        refund_arn: '205907014017',
+      }),
+    };
+  });
+
+  assert.equal(statusAfterPoll, 'refunded');
+  assert.equal(orderData.refundArn, '205907014017');
 });

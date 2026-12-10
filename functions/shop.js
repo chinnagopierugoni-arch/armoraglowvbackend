@@ -174,16 +174,25 @@ export async function createOrder(db, request) {
         );
       }
 
-      return { orderId, orderNumber: previous.get('orderNumber') };
+      return { orderId, orderNumber: previous.get('orderNumber'), outOfStockProducts: [] };
     }
 
     const profileRef = db.collection('profiles').doc(uid);
+    const notifRefs = lines.map(line =>
+      db.collection('adminNotifications').doc(`out_of_stock_${line.productId}`),
+    );
 
-    const [profile, savedAddress, ...products] = await transaction.getAll(
+    const allRefs = [
       profileRef,
       profileRef.collection('addresses').doc(addressId),
       ...lines.map(line => db.collection('products').doc(line.productId)),
-    );
+      ...notifRefs,
+    ];
+    const snapshots = await transaction.getAll(...allRefs);
+    const profile = snapshots[0];
+    const savedAddress = snapshots[1];
+    const products = snapshots.slice(2, 2 + lines.length);
+    const notifSnapshots = snapshots.slice(2 + lines.length);
 
     if (!profile.exists || !savedAddress.exists) {
       throw new DomainError(
@@ -240,18 +249,35 @@ export async function createOrder(db, request) {
       const item = snapshot.data();
       const line = lines[index];
 
+      if (item?.active !== true || typeof item.name !== 'string') {
+        throw new DomainError(
+          'failed-precondition',
+          'An item is unavailable right now.'
+        );
+      }
+
+      if (!Number.isInteger(item.stock) || item.stock <= 0) {
+        throw new DomainError(
+          'failed-precondition',
+          `${item.name} is currently out of stock.`
+        );
+      }
+
+      if (item.stock < line.quantity) {
+        throw new DomainError(
+          'failed-precondition',
+          `${item.name} only has ${item.stock} left in stock.`
+        );
+      }
+
       if (
-        item?.active !== true ||
-        !Number.isInteger(item.stock) ||
-        item.stock < line.quantity ||
         !Number.isSafeInteger(item.pricePaise) ||
         item.pricePaise < 0 ||
-        item.pricePaise > 1000000000 ||
-        typeof item.name !== 'string'
+        item.pricePaise > 1000000000
       ) {
         throw new DomainError(
           'failed-precondition',
-          'An item is unavailable or has insufficient stock.'
+          'An item has an invalid price.'
         );
       }
 
@@ -274,10 +300,47 @@ export async function createOrder(db, request) {
     const convenienceFeePaise = paymentMethod === 'cod' ? COD_CONVENIENCE_FEE_PAISE : 0;
     const totalPaise = subtotalPaise + convenienceFeePaise;
 
+    const outOfStockProducts = [];
     for (const [index, snapshot] of products.entries()) {
+      const line = lines[index];
+      const remainingStock = snapshot.get('stock') - line.quantity;
       transaction.update(snapshot.ref, {
-        stock: snapshot.get('stock') - lines[index].quantity,
+        stock: remainingStock,
+        updatedAt: FieldValue.serverTimestamp(),
       });
+
+      if (remainingStock <= 0) {
+        const productName = priced[index].name;
+        const notifSnap = notifSnapshots[index];
+        const notifRef = notifSnap?.ref ?? db.collection('adminNotifications').doc(`out_of_stock_${snapshot.id}`);
+        const alertDoc = {
+          type: 'out_of_stock',
+          severity: 'critical',
+          productId: snapshot.id,
+          productName,
+          stock: remainingStock,
+          purchasedQuantity: line.quantity,
+          orderId,
+          orderNumber,
+          customerName: customerSnapshot.name,
+          message: `${productName} is now out of stock (0 left after order ${orderNumber}).`,
+          resolved: false,
+          acknowledged: false,
+          triggeredAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+        if (notifSnap?.exists) {
+          transaction.update(notifRef, alertDoc);
+        } else {
+          transaction.create(notifRef, alertDoc);
+        }
+        outOfStockProducts.push({
+          productId: snapshot.id,
+          productName,
+          stock: remainingStock,
+          purchasedQuantity: line.quantity,
+        });
+      }
     }
 
     transaction.create(order, {
@@ -303,7 +366,7 @@ export async function createOrder(db, request) {
       ],
     });
 
-    return { orderId, orderNumber };
+    return { orderId, orderNumber, outOfStockProducts };
   });
 }
 
@@ -345,10 +408,28 @@ export async function cancelCustomerOrder(db, request) {
     }
 
     const items = Array.isArray(order.get('items')) ? order.get('items') : [];
-    for (const item of items) {
-      if (item?.productId && Number.isInteger(item.quantity) && item.quantity > 0) {
-        transaction.update(db.collection('products').doc(item.productId), {
-          stock: FieldValue.increment(item.quantity),
+    const validItems = items.filter(
+      item => item?.productId && Number.isInteger(item.quantity) && item.quantity > 0,
+    );
+    const notifSnaps = validItems.length && typeof transaction.getAll === 'function'
+      ? await transaction.getAll(
+          ...validItems.map(item => db.collection('adminNotifications').doc(`out_of_stock_${item.productId}`)),
+        )
+      : [];
+
+    for (const [idx, item] of validItems.entries()) {
+      transaction.update(db.collection('products').doc(item.productId), {
+        stock: FieldValue.increment(item.quantity),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      const notifSnap = notifSnaps[idx];
+      if (notifSnap?.exists && notifSnap.get('resolved') !== true) {
+        transaction.update(notifSnap.ref, {
+          resolved: true,
+          stock: item.quantity,
+          resolvedReason: 'Order cancelled by customer and stock restored.',
+          resolvedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         });
       }
     }
@@ -450,8 +531,33 @@ export async function updateOrderStatus(db, request, fixedStatus) {
     if (release && order.get('paymentStatus') !== 'pending') {
       throw new DomainError('failed-precondition', 'Paid orders require the refund workflow.');
     }
-    if (release || approveReturn) for (const item of order.get('items')) {
-      transaction.update(db.collection('products').doc(item.productId), { stock: FieldValue.increment(item.quantity) });
+    const orderItems = Array.isArray(order.get('items')) ? order.get('items') : [];
+    const restoreNotifSnaps = (release || approveReturn) && orderItems.length && typeof transaction.getAll === 'function'
+      ? await transaction.getAll(
+          ...orderItems
+            .filter(item => item?.productId && Number.isInteger(item.quantity) && item.quantity > 0)
+            .map(item => db.collection('adminNotifications').doc(`out_of_stock_${item.productId}`)),
+        )
+      : [];
+    if (release || approveReturn) {
+      let notifIdx = 0;
+      for (const item of orderItems) {
+        if (!item?.productId || !Number.isInteger(item.quantity) || item.quantity <= 0) continue;
+        transaction.update(db.collection('products').doc(item.productId), {
+          stock: FieldValue.increment(item.quantity),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        const notifSnap = restoreNotifSnaps[notifIdx++];
+        if (notifSnap?.exists && notifSnap.get('resolved') !== true) {
+          transaction.update(notifSnap.ref, {
+            resolved: true,
+            stock: item.quantity,
+            resolvedReason: `Stock restored after order ${status}.`,
+            resolvedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      }
     }
     const existingReturn = order.get('returnRequest');
     const returnPatch = previous === 'return_requested'

@@ -155,6 +155,9 @@ function adminOrderData(snapshot) {
     history: Array.isArray(data.history) ? data.history : [],
     cancellationReason: data.cancellationReason ?? null,
     refundStatus: data.refundStatus ?? null,
+    refundId: data.refundId ?? null,
+    refundArn: data.refundArn ?? null,
+    refundNote: data.refundNote ?? null,
     returnRequest: data.returnRequest ?? null,
   };
 }
@@ -189,6 +192,7 @@ export async function getAdminDashboard(db, request) {
     recentOrders,
     recentEnquiries,
     lowStock,
+    outOfStockAlerts,
   ] = await Promise.all([
     products.count().get(),
     products.where('active', '==', true).count().get(),
@@ -210,7 +214,13 @@ export async function getAdminDashboard(db, request) {
       .orderBy('stock', 'asc')
       .limit(8)
       .get(),
+    products.where('stock', '<=', 0).limit(50).get().catch(() => ({ docs: [] })),
   ]);
+
+  const outOfStockCount = outOfStockAlerts.docs.filter(doc => {
+    const s = doc.get('stock');
+    return Number.isInteger(s) && s <= 0;
+  }).length;
 
   return {
     totalProducts: productCount.data().count,
@@ -225,6 +235,7 @@ export async function getAdminDashboard(db, request) {
     recentEnquiries: recentEnquiries.docs.map(enquiryData),
     lowStockProducts: lowStock.docs.map(productData),
     lowStockThreshold,
+    outOfStockCount,
   };
 }
 
@@ -521,6 +532,9 @@ export async function saveAdminProduct(db, request) {
   }
 
   const batch = db.batch();
+  const initialStock = current
+    ? null
+    : integer(input.stock ?? 0, 0, 1000000, 'product stock');
 
   batch.set(
     ref,
@@ -532,18 +546,28 @@ export async function saveAdminProduct(db, request) {
       ...(current
         ? {}
         : {
-            stock: integer(
-              input.stock ?? 0,
-              0,
-              1000000,
-              'product stock'
-            ),
+            stock: initialStock,
             createdAt: FieldValue.serverTimestamp(),
           }),
       updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );
+
+  if (!current && initialStock === 0) {
+    batch.set(db.collection('adminNotifications').doc(`out_of_stock_${ref.id}`), {
+      type: 'out_of_stock',
+      severity: 'critical',
+      productId: ref.id,
+      productName: product.name,
+      stock: 0,
+      message: `${product.name} was added with 0 units in stock.`,
+      resolved: false,
+      acknowledged: false,
+      triggeredAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
 
   batch.create(db.collection('adminAudit').doc(), {
     uid,
@@ -616,21 +640,54 @@ export async function setAdminInventory(db, request) {
 
   const stock = integer(input.stock, 0, 1000000, 'stock');
   const product = db.collection('products').doc(input.productId);
+  const notifRef = db.collection('adminNotifications').doc(`out_of_stock_${input.productId}`);
   const audit = db.collection('adminAudit').doc();
 
   await db.runTransaction(async transaction => {
-    const snapshot = await transaction.get(product);
+    const [snapshot, notifSnap] = await Promise.all([
+      transaction.get(product),
+      transaction.get(notifRef),
+    ]);
 
     if (!snapshot.exists) {
       throw new DomainError('not-found', 'Product not found.');
     }
 
     const previousStock = snapshot.get('stock');
+    const productName = snapshot.get('name') ?? 'Product';
 
     transaction.update(product, {
       stock,
       updatedAt: FieldValue.serverTimestamp(),
     });
+
+    if (stock === 0) {
+      const alertDoc = {
+        type: 'out_of_stock',
+        severity: 'critical',
+        productId: input.productId,
+        productName,
+        stock: 0,
+        message: `${productName} is out of stock (0 units remaining).`,
+        resolved: false,
+        acknowledged: false,
+        triggeredAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      if (notifSnap?.exists) {
+        transaction.update(notifRef, alertDoc);
+      } else {
+        transaction.create(notifRef, alertDoc);
+      }
+    } else if (notifSnap?.exists && notifSnap.get('resolved') !== true) {
+      transaction.update(notifRef, {
+        resolved: true,
+        stock,
+        resolvedReason: 'Restocked by administrator.',
+        resolvedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
 
     transaction.create(audit, {
       uid,
@@ -648,6 +705,141 @@ export async function setAdminInventory(db, request) {
     productId: input.productId,
     stock,
   };
+}
+
+function toMs(value) {
+  if (!value) return null;
+  if (typeof value?.toMillis === 'function') {
+    try { return value.toMillis(); } catch { return null; }
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export async function listAdminNotifications(db, request) {
+  requireAdministrator(request);
+
+  const [notifSnap, zeroStockSnap] = await Promise.all([
+    db.collection('adminNotifications').limit(100).get().catch(() => ({ docs: [] })),
+    db.collection('products').where('stock', '<=', 0).limit(50).get().catch(() => ({ docs: [] })),
+  ]);
+
+  const byId = new Map();
+  for (const doc of notifSnap.docs) {
+    const data = doc.data() ?? {};
+    byId.set(doc.id, {
+      id: doc.id,
+      type: data.type ?? 'out_of_stock',
+      severity: data.severity ?? 'critical',
+      productId: data.productId ?? doc.id.replace(/^out_of_stock_/, ''),
+      productName: data.productName ?? 'Product',
+      stock: Number.isInteger(data.stock) ? data.stock : 0,
+      purchasedQuantity: Number.isInteger(data.purchasedQuantity) ? data.purchasedQuantity : null,
+      orderId: data.orderId ?? null,
+      orderNumber: data.orderNumber ?? null,
+      customerName: data.customerName ?? null,
+      message: data.message ?? `${data.productName ?? 'Product'} is out of stock.`,
+      resolved: data.resolved === true,
+      acknowledged: data.acknowledged === true,
+      resolvedReason: data.resolvedReason ?? null,
+      triggeredAtMs: toMs(data.triggeredAt),
+      updatedAtMs: toMs(data.updatedAt) ?? toMs(data.triggeredAt),
+    });
+  }
+
+  // Ensure any active or existing product currently at <= 0 stock appears immediately as an alert.
+  for (const doc of zeroStockSnap.docs) {
+    const prod = doc.data() ?? {};
+    const stock = Number.isInteger(prod.stock) ? prod.stock : 0;
+    if (stock > 0) continue;
+    const notifId = `out_of_stock_${doc.id}`;
+    const existing = byId.get(notifId);
+    if (!existing) {
+      byId.set(notifId, {
+        id: notifId,
+        type: 'out_of_stock',
+        severity: 'critical',
+        productId: doc.id,
+        productName: prod.name ?? 'Product',
+        stock,
+        purchasedQuantity: null,
+        orderId: null,
+        orderNumber: null,
+        customerName: null,
+        message: `${prod.name ?? 'Product'} is out of stock (0 units remaining).`,
+        resolved: false,
+        acknowledged: false,
+        resolvedReason: null,
+        triggeredAtMs: toMs(prod.updatedAt) ?? Date.now(),
+        updatedAtMs: toMs(prod.updatedAt) ?? Date.now(),
+      });
+    } else if (existing.resolved) {
+      // Stock is still 0, keep alert active.
+      byId.set(notifId, {
+        ...existing,
+        stock,
+        resolved: false,
+      });
+    }
+  }
+
+  const notifications = [...byId.values()].sort((a, b) => {
+    if (a.resolved !== b.resolved) return a.resolved ? 1 : -1;
+    return (b.updatedAtMs ?? b.triggeredAtMs ?? 0) - (a.updatedAtMs ?? a.triggeredAtMs ?? 0);
+  });
+
+  const unresolvedCount = notifications.filter(n => !n.resolved).length;
+  const unacknowledgedCount = notifications.filter(n => !n.resolved && !n.acknowledged).length;
+
+  return {
+    notifications,
+    unresolvedCount,
+    unacknowledgedCount,
+  };
+}
+
+export async function acknowledgeAdminNotification(db, request) {
+  const uid = requireAdministrator(request);
+  const input = record(request.data, 'notification acknowledgement');
+  const notificationId = text(input.notificationId, 120, 'notification ID');
+  if (!idPattern.test(notificationId)) {
+    throw new DomainError('invalid-argument', 'Invalid notification ID.');
+  }
+
+  const ref = db.collection('adminNotifications').doc(notificationId);
+  const snap = await ref.get();
+  if (snap.exists) {
+    await ref.update({
+      acknowledged: true,
+      acknowledgedBy: uid,
+      acknowledgedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  } else if (notificationId.startsWith('out_of_stock_')) {
+    const productId = notificationId.slice('out_of_stock_'.length);
+    const prodSnap = await db.collection('products').doc(productId).get().catch(() => null);
+    const productName = prodSnap?.exists ? (prodSnap.get('name') ?? 'Product') : 'Product';
+    const stock = prodSnap?.exists && Number.isInteger(prodSnap.get('stock')) ? prodSnap.get('stock') : 0;
+    await ref.set({
+      type: 'out_of_stock',
+      severity: 'critical',
+      productId,
+      productName,
+      stock,
+      message: `${productName} is out of stock (0 units remaining).`,
+      resolved: stock > 0,
+      acknowledged: true,
+      acknowledgedBy: uid,
+      acknowledgedAt: FieldValue.serverTimestamp(),
+      triggeredAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  } else {
+    throw new DomainError('not-found', 'Notification not found.');
+  }
+
+  return { notificationId, acknowledged: true };
 }
 
 export async function listAdminCustomers(db, auth, request) {

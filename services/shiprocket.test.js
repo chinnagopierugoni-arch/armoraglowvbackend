@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   assignShiprocketAwb,
+  authenticateShiprocket,
+  calculateShippingRates,
   createShiprocketOrder,
   generateShiprocketLabel,
+  listShiprocketPickupLocations,
 } from './shiprocket.js';
 
 const payload = { order_id: 'AG-TEST-ORDER' };
@@ -318,5 +321,72 @@ test('classifies a label-generation timeout as outcome unknown', async () => {
       },
     }),
     error => error.bookingOutcome === 'unknown',
+  );
+});
+
+test('exposes 503 when Shiprocket credentials are missing', async () => {
+  await assert.rejects(
+    authenticateShiprocket({ env: {} }),
+    error =>
+      error.statusCode === 503 &&
+      error.expose === true &&
+      /SHIPROCKET_EMAIL/.test(error.message),
+  );
+});
+
+test('exposes 502 when Shiprocket authentication fails or is unreachable', async () => {
+  await assert.rejects(
+    authenticateShiprocket({
+      env: { SHIPROCKET_EMAIL: 'api@example.test', SHIPROCKET_PASSWORD: 'secret' },
+      fetchImpl: async () => ({
+        ok: false,
+        status: 401,
+        json: async () => ({ message: 'Invalid credentials.' }),
+      }),
+    }),
+    error =>
+      error.statusCode === 502 &&
+      error.expose === true &&
+      /Shiprocket authentication failed \(401\)/.test(error.message),
+  );
+
+  await assert.rejects(
+    authenticateShiprocket({
+      env: { SHIPROCKET_EMAIL: 'api@example.test', SHIPROCKET_PASSWORD: 'secret' },
+      fetchImpl: async () => {
+        throw new Error('network error');
+      },
+    }),
+    error =>
+      error.statusCode === 502 &&
+      error.expose === true &&
+      /Could not reach Shiprocket/.test(error.message),
+  );
+});
+
+test('surfaces 400 validation errors and 502 upstream errors for rate and pickup lookups', async () => {
+  await assert.rejects(
+    calculateShippingRates({
+      pickupPostcode: '523002',
+      deliveryPostcode: 'bad',
+      weight: 0.5,
+      authenticate: async () => 'mock-token',
+    }),
+    error => error.statusCode === 400 && /delivery PIN code/i.test(error.message),
+  );
+
+  await assert.rejects(
+    listShiprocketPickupLocations({
+      authenticate: async () => 'mock-token',
+      fetchImpl: async () => ({
+        ok: false,
+        status: 403,
+        json: async () => ({ message: 'Unauthorized Shiprocket account.' }),
+      }),
+    }),
+    error =>
+      error.statusCode === 502 &&
+      error.expose === true &&
+      /Unauthorized Shiprocket account/.test(error.message),
   );
 });

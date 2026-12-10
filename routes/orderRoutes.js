@@ -10,8 +10,10 @@ import { ApiError } from '../middleware/errorHandler.js';
 import { requireAuthenticatedUser } from '../middleware/auth.js';
 import {
   createCashfreeOrder,
+  createCashfreeRefund,
   createCashfreeUpiLinks,
   getCashfreeConfig,
+  refreshCashfreeRefundStatus,
   verifyAndMarkCashfreeOrderPaid,
 } from '../services/cashfree.js';
 import {
@@ -138,6 +140,12 @@ router.post('/', async (request, response, next) => {
     storeRealtimeHub.notifyOrdersChanged({ orderNumber: created.orderNumber });
     storeRealtimeHub.notifyCustomerOrdersChanged(auth.uid, { orderId: created.orderId });
     storeRealtimeHub.notifyCatalogChanged(db);
+    if (created.outOfStockProducts?.length) {
+      storeRealtimeHub.notifyOutOfStock({
+        orderNumber: created.orderNumber,
+        products: created.outOfStockProducts,
+      });
+    }
     const snapshot = await db.collection('orders').doc(created.orderId).get();
     if (!snapshot.exists || snapshot.get('customerId') !== auth.uid) {
       throw new ApiError(500, 'The order could not be retrieved after checkout.');
@@ -237,15 +245,74 @@ router.post('/:orderId/cancel', async (request, response, next) => {
     const uid = request.authenticatedUser.uid;
     const { orderId } = request.params;
     const reason = request.body?.reason ?? 'Cancelled by customer';
+
+    // Reconcile pending Cashfree payment before cancelling so paid money is always refunded.
+    const preCancelSnap = await db.collection('orders').doc(orderId).get();
+    if (
+      preCancelSnap.exists &&
+      preCancelSnap.get('customerId') === uid &&
+      preCancelSnap.get('paymentMethod') === 'cashfree' &&
+      preCancelSnap.get('paymentStatus') !== 'paid'
+    ) {
+      try {
+        await verifyAndMarkCashfreeOrderPaid(db, preCancelSnap, getCashfreeConfig());
+      } catch {
+        // Proceed cleanly even if unpaid or Cashfree is unreachable.
+      }
+    }
+
     await cancelCustomerOrder(db, {
       auth: { uid, token: request.authenticatedUser.token },
       data: { orderId, reason },
     });
+
+    const cancelledSnap = await db.collection('orders').doc(orderId).get();
+    if (
+      cancelledSnap.exists &&
+      cancelledSnap.get('paymentMethod') === 'cashfree' &&
+      cancelledSnap.get('paymentStatus') === 'paid'
+    ) {
+      try {
+        await createCashfreeRefund(db, cancelledSnap, getCashfreeConfig(), { reason });
+      } catch (refundErr) {
+        if (process.env.NODE_ENV !== 'test') {
+          console.warn('Automatic Cashfree refund initiation deferred:', refundErr?.message ?? refundErr);
+        }
+      }
+    }
+
     const updated = await db.collection('orders').doc(orderId).get();
     storeRealtimeHub.notifyOrdersChanged({ orderId, action: 'cancelled' });
     storeRealtimeHub.notifyCustomerOrdersChanged(uid, { orderId, action: 'cancelled' });
     storeRealtimeHub.notifyCatalogChanged(db);
+    storeRealtimeHub.notifyNotificationsChanged({ orderId, action: 'stock_restored' });
     response.json({ success: true, data: serializeOrderDoc(updated) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/:orderId/refund-status', async (request, response, next) => {
+  try {
+    const uid = request.authenticatedUser.uid;
+    const snapshot = await db.collection('orders').doc(request.params.orderId).get();
+    if (!snapshot.exists || snapshot.get('customerId') !== uid) {
+      throw new ApiError(404, 'Order not found.');
+    }
+    if (snapshot.get('paymentMethod') === 'cashfree' && snapshot.get('paymentStatus') === 'paid') {
+      const config = getCashfreeConfig();
+      if (snapshot.get('refundId')) {
+        await refreshCashfreeRefundStatus(db, snapshot, config);
+      } else if (['cancelled', 'returned'].includes(snapshot.get('status'))) {
+        await createCashfreeRefund(db, snapshot, config, {
+          reason: snapshot.get('cancellationReason') || snapshot.get('returnRequest')?.reason || 'Order refund',
+        });
+      }
+    }
+    const refreshed = await db.collection('orders').doc(request.params.orderId).get();
+    storeRealtimeHub.notifyOrdersChanged({ orderId: refreshed.id });
+    storeRealtimeHub.notifyCustomerOrdersChanged(uid, { orderId: refreshed.id });
+    response.json({ success: true, data: serializeOrderDoc(refreshed) });
   } catch (error) {
     next(error);
   }

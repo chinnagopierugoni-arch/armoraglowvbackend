@@ -1,4 +1,6 @@
 
+import { ApiError } from '../middleware/errorHandler.js';
+
 const SHIPROCKET_BASE_URL =
   'https://apiv2.shiprocket.in/v1/external';
 
@@ -6,8 +8,8 @@ let cachedToken = null;
 let tokenExpiresAt = 0;
 let pendingAuthentication = null;
 
-function bookingError(message, outcome) {
-  const error = new Error(message);
+function bookingError(message, outcome, statusCode = 502) {
+  const error = new ApiError(statusCode, message, { expose: true });
   error.bookingOutcome = outcome;
   return error;
 }
@@ -23,12 +25,16 @@ export async function calculateShippingRates({
   deliveryPostcode,
   weight,
   cod = false,
+  authenticate = authenticateShiprocket,
+  fetchImpl = globalThis.fetch,
 }) {
   const result = await checkCourierServiceability({
     pickupPostcode,
     deliveryPostcode,
     weight,
     cod,
+    authenticate,
+    fetchImpl,
   });
 
   const couriers =
@@ -59,56 +65,100 @@ export async function calculateShippingRates({
   };
 }
 
-export async function authenticateShiprocket() {
-  const email = process.env.SHIPROCKET_EMAIL?.trim();
-  const password = process.env.SHIPROCKET_PASSWORD;
+export async function authenticateShiprocket({
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const email = env.SHIPROCKET_EMAIL?.trim();
+  const password = env.SHIPROCKET_PASSWORD;
 
   if (!email || !password) {
-    throw new Error('Shiprocket credentials are not configured.');
+    throw new ApiError(
+      503,
+      'Shiprocket is not configured on the backend. Add SHIPROCKET_EMAIL and SHIPROCKET_PASSWORD.',
+      { expose: true },
+    );
   }
 
-  if (cachedToken && Date.now() < tokenExpiresAt) {
+  const useCache = env === process.env && fetchImpl === globalThis.fetch;
+  if (useCache && cachedToken && Date.now() < tokenExpiresAt) {
     return cachedToken;
   }
 
-  if (pendingAuthentication) {
+  if (useCache && pendingAuthentication) {
     return pendingAuthentication;
   }
 
-  pendingAuthentication = (async () => {
-    const response = await fetch(
-      `${SHIPROCKET_BASE_URL}/auth/login`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+  const performAuth = async () => {
+    let response;
+    try {
+      response = await fetchImpl(
+        `${SHIPROCKET_BASE_URL}/auth/login`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ email, password }),
+          signal: AbortSignal.timeout(15000),
         },
-        body: JSON.stringify({ email, password }),
-        signal: AbortSignal.timeout(15000),
-      },
-    );
-
-    if (!response.ok) {
-      throw new Error(
-        `Shiprocket authentication failed (${response.status}).`,
+      );
+    } catch {
+      throw new ApiError(
+        502,
+        'Could not reach Shiprocket for authentication. Try again later.',
+        { expose: true },
       );
     }
 
-    const result = await response.json();
-
-    if (
-      typeof result.token !== 'string' ||
-      !result.token.trim()
-    ) {
-      throw new Error('Invalid Shiprocket authentication response.');
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      throw new ApiError(
+        502,
+        `Shiprocket authentication failed (${response.status}).`,
+        { expose: true },
+      );
     }
 
-    cachedToken = result.token;
-    tokenExpiresAt =
-      Date.now() + 9 * 24 * 60 * 60 * 1000;
+    if (!response.ok) {
+      const detail =
+        typeof result?.message === 'string' && result.message.trim()
+          ? ` ${result.message.trim()}`
+          : '';
+      throw new ApiError(
+        502,
+        `Shiprocket authentication failed (${response.status}).${detail}`.slice(0, 500),
+        { expose: true },
+      );
+    }
 
-    return cachedToken;
-  })();
+    if (
+      typeof result?.token !== 'string' ||
+      !result.token.trim()
+    ) {
+      throw new ApiError(
+        502,
+        'Invalid Shiprocket authentication response.',
+        { expose: true },
+      );
+    }
+
+    if (useCache) {
+      cachedToken = result.token;
+      tokenExpiresAt =
+        Date.now() + 9 * 24 * 60 * 60 * 1000;
+    }
+
+    return result.token;
+  };
+
+  if (!useCache) {
+    return performAuth();
+  }
+
+  pendingAuthentication = performAuth();
 
   try {
     return await pendingAuthentication;
@@ -124,10 +174,11 @@ async function shiprocketRequest(
     body,
     token: providedToken,
     classifyHttpError = classifyShiprocketHttpError,
+    authenticate = authenticateShiprocket,
   } = {},
   fetchImpl = globalThis.fetch,
 ) {
-  const token = providedToken ?? await authenticateShiprocket();
+  const token = providedToken ?? await authenticate();
 
   const options = {
     method,
@@ -143,7 +194,21 @@ async function shiprocketRequest(
     options.body = JSON.stringify(body);
   }
 
-  const response = await fetchImpl(`${SHIPROCKET_BASE_URL}${path}`, options);
+  let response;
+  try {
+    response = await fetchImpl(`${SHIPROCKET_BASE_URL}${path}`, options);
+  } catch {
+    throw bookingError(
+      'Could not reach Shiprocket. Try again later.',
+      'unknown',
+      502,
+    );
+  }
+
+  if (response.status === 401 && providedToken === undefined) {
+    cachedToken = null;
+    tokenExpiresAt = 0;
+  }
 
   let result;
   try {
@@ -152,6 +217,7 @@ async function shiprocketRequest(
     throw bookingError(
       'Shiprocket returned an invalid response.',
       classifyHttpError(response.status),
+      502,
     );
   }
 
@@ -166,6 +232,7 @@ async function shiprocketRequest(
     throw bookingError(
       message.slice(0, 500),
       classifyHttpError(response.status),
+      502,
     );
   }
 
@@ -371,13 +438,15 @@ export async function checkCourierServiceability({
   deliveryPostcode,
   weight,
   cod = false,
+  authenticate = authenticateShiprocket,
+  fetchImpl = globalThis.fetch,
 }) {
   if (!/^\d{6}$/.test(String(pickupPostcode))) {
-    throw new Error('Invalid pickup PIN code.');
+    throw new ApiError(400, 'Invalid pickup PIN code.');
   }
 
   if (!/^\d{6}$/.test(String(deliveryPostcode))) {
-    throw new Error('Invalid delivery PIN code.');
+    throw new ApiError(400, 'Invalid delivery PIN code.');
   }
 
   if (
@@ -385,7 +454,7 @@ export async function checkCourierServiceability({
     !Number.isFinite(weight) ||
     weight <= 0
   ) {
-    throw new Error('Weight must be a positive number in kilograms.');
+    throw new ApiError(400, 'Weight must be a positive number in kilograms.');
   }
 
   const params = new URLSearchParams({
@@ -397,19 +466,28 @@ export async function checkCourierServiceability({
 
   return shiprocketRequest(
     `/courier/serviceability/?${params.toString()}`,
+    { authenticate },
+    fetchImpl,
   );
 }
 
-export async function listShiprocketPickupLocations() {
+export async function listShiprocketPickupLocations({
+  authenticate = authenticateShiprocket,
+  fetchImpl = globalThis.fetch,
+} = {}) {
   const result = await shiprocketRequest(
     '/settings/company/pickup',
+    { authenticate },
+    fetchImpl,
   );
 
   const locations = result?.data?.shipping_address;
 
   if (!Array.isArray(locations)) {
-    throw new Error(
+    throw new ApiError(
+      502,
       'Shiprocket returned an unexpected pickup-location response.',
+      { expose: true },
     );
   }
 
@@ -423,8 +501,8 @@ export async function listShiprocketPickupLocations() {
   }));
 }
 
-export async function testShiprocketConnection() {
-  await authenticateShiprocket();
+export async function testShiprocketConnection(options = {}) {
+  await authenticateShiprocket(options);
 
   return {
     connected: true,
