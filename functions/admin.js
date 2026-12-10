@@ -93,12 +93,33 @@ function orderSummary(snapshot) {
   };
 }
 
+function normalizeIngredients(value) {
+  const raw = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(/[\n,;]+/)
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const clean = entry.trim().replace(/\s+/g, ' ').slice(0, 120);
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+
 function productData(snapshot) {
   const data = snapshot.data();
   return {
     id: snapshot.id,
     name: data.name ?? '',
     description: data.description ?? '',
+    ingredients: normalizeIngredients(data.ingredients),
     pricePaise: Number.isSafeInteger(data.pricePaise) ? data.pricePaise : 0,
     stock: Number.isInteger(data.stock) ? data.stock : 0,
     active: data.active === true,
@@ -423,6 +444,27 @@ export async function saveAdminProduct(db, request) {
     throw new DomainError('invalid-argument', 'Check the product ID.');
   }
 
+  if (
+    input.ingredients !== undefined &&
+    !Array.isArray(input.ingredients) &&
+    typeof input.ingredients !== 'string'
+  ) {
+    throw new DomainError(
+      'invalid-argument',
+      'Check the product ingredients.'
+    );
+  }
+
+  if (typeof input.ingredients === 'string' && input.ingredients.length > 4000) {
+    throw new DomainError(
+      'invalid-argument',
+      'Ingredients text must be 4,000 characters or fewer.'
+    );
+  }
+
+  const hasIngredientsField = input.ingredients !== undefined;
+  const ingredients = hasIngredientsField ? normalizeIngredients(input.ingredients) : undefined;
+
   const product = {
     name: text(input.name, 120, 'product name'),
     description:
@@ -540,6 +582,11 @@ export async function saveAdminProduct(db, request) {
     ref,
     {
       ...product,
+      ...(hasIngredientsField
+        ? { ingredients }
+        : current
+          ? {}
+          : { ingredients: [] }),
       categoryId,
       imageUrl,
       imagePublicId,

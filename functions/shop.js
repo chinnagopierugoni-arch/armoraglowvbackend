@@ -608,3 +608,166 @@ export async function addProduct(db, request) {
   await batch.commit();
   return { productId: ref.id };
 }
+
+function reviewTimestampMs(value) {
+  if (!value) return 0;
+  if (typeof value?.toMillis === 'function') {
+    try { return value.toMillis(); } catch { return 0; }
+  }
+  if (typeof value?.toDate === 'function') {
+    try { return value.toDate().getTime(); } catch { return 0; }
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function reviewIsoString(value) {
+  const ms = reviewTimestampMs(value);
+  return ms > 0 ? new Date(ms).toISOString() : new Date().toISOString();
+}
+
+export async function findVerifiedPurchaseForProduct(db, uid, productId) {
+  if (typeof uid !== 'string' || !uid.trim() || typeof productId !== 'string' || !idPattern.test(productId)) {
+    return { purchased: false };
+  }
+  const snap = await db.collection('orders').where('customerId', '==', uid).limit(50).get();
+  for (const doc of snap.docs) {
+    const order = doc.data() ?? {};
+    const status = String(order.status ?? '').toLowerCase();
+    if (status === 'cancelled' || status === 'rejected' || status === 'returned') continue;
+    if (order.paymentMethod === 'cashfree' && order.paymentStatus !== 'paid') continue;
+    const items = Array.isArray(order.items) ? order.items : [];
+    if (items.some(item => item?.productId === productId)) {
+      return {
+        purchased: true,
+        orderId: doc.id,
+        orderNumber: order.orderNumber ?? doc.id,
+        customerName: order.customerSnapshot?.name ?? '',
+      };
+    }
+  }
+  return { purchased: false };
+}
+
+function serializeReviewDoc(doc, viewerUid = null) {
+  const data = doc.data() ?? {};
+  const rating = Number.isInteger(data.rating) ? Math.min(5, Math.max(1, data.rating)) : 5;
+  return {
+    id: doc.id,
+    productId: data.productId ?? '',
+    rating,
+    comment: typeof data.comment === 'string' ? data.comment : '',
+    authorName: typeof data.authorName === 'string' && data.authorName.trim()
+      ? data.authorName.trim()
+      : 'Verified Customer',
+    verifiedPurchase: data.verifiedPurchase !== false,
+    createdAt: reviewIsoString(data.createdAt ?? data.updatedAt),
+    updatedAt: reviewIsoString(data.updatedAt ?? data.createdAt),
+    isOwn: Boolean(viewerUid && data.customerId === viewerUid),
+    _sortMs: reviewTimestampMs(data.updatedAt ?? data.createdAt),
+  };
+}
+
+export async function listProductReviews(db, { productId, uid = null } = {}) {
+  if (typeof productId !== 'string' || !idPattern.test(productId)) {
+    throw new DomainError('invalid-argument', 'Check the product ID.');
+  }
+  const [reviewSnap, purchase] = await Promise.all([
+    db.collection('productReviews').where('productId', '==', productId).limit(100).get().catch(() => ({ docs: [] })),
+    uid ? findVerifiedPurchaseForProduct(db, uid, productId).catch(() => ({ purchased: false })) : Promise.resolve({ purchased: false }),
+  ]);
+
+  const mapped = reviewSnap.docs
+    .filter(doc => (doc.data()?.productId ?? productId) === productId)
+    .map(doc => serializeReviewDoc(doc, uid))
+    .sort((a, b) => b._sortMs - a._sortMs)
+    .map(({ _sortMs: _ignored, ...rest }) => rest);
+
+  const reviewCount = mapped.length;
+  const averageRating = reviewCount
+    ? Number((mapped.reduce((sum, item) => sum + item.rating, 0) / reviewCount).toFixed(1))
+    : 0;
+  const myReview = uid ? (mapped.find(item => item.isOwn) ?? null) : null;
+
+  return {
+    productId,
+    reviews: mapped,
+    reviewCount,
+    averageRating,
+    canReview: Boolean(uid && purchase.purchased),
+    myReview,
+    reason: uid
+      ? (purchase.purchased
+          ? null
+          : 'You can review and comment on this product only after purchasing it.')
+      : 'Sign in after buying this product to add your rating and comment.',
+  };
+}
+
+export async function submitProductReview(db, request) {
+  const uid = requireCustomer(request);
+  const { productId, rating, comment } = request.data ?? {};
+  if (typeof productId !== 'string' || !idPattern.test(productId)) {
+    throw new DomainError('invalid-argument', 'Check the product ID.');
+  }
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    throw new DomainError('invalid-argument', 'Choose a star rating from 1 to 5.');
+  }
+  const cleanComment = string(comment, 1000, 'review comment');
+  if (cleanComment.length < 2) {
+    throw new DomainError('invalid-argument', 'Please write a short comment for your review.');
+  }
+
+  const productRef = db.collection('products').doc(productId);
+  const productSnap = await productRef.get();
+  if (!productSnap.exists) {
+    throw new DomainError('not-found', 'Product not found.');
+  }
+
+  const purchase = await findVerifiedPurchaseForProduct(db, uid, productId);
+  if (!purchase.purchased) {
+    throw new DomainError(
+      'permission-denied',
+      'You can review and comment on this product only after buying it.',
+    );
+  }
+
+  const profSnap = await db.collection('profiles').doc(uid).get().catch(() => null);
+  const authorName =
+    safeOptionalText(profSnap?.exists ? profSnap.get('name') : '', 80) ||
+    safeOptionalText(purchase.customerName, 80) ||
+    safeOptionalText(request.auth?.token?.name, 80) ||
+    'Verified Customer';
+
+  const reviewId = `${productId}_${uid}`;
+  const reviewRef = db.collection('productReviews').doc(reviewId);
+  const existing = await reviewRef.get().catch(() => null);
+  const nowIso = new Date().toISOString();
+  const payload = {
+    productId,
+    customerId: uid,
+    authorName,
+    rating,
+    comment: cleanComment,
+    verifiedPurchase: true,
+    orderId: purchase.orderId,
+    orderNumber: purchase.orderNumber,
+    ...(existing?.exists ? {} : { createdAt: FieldValue.serverTimestamp(), createdAtIso: nowIso }),
+    updatedAt: FieldValue.serverTimestamp(),
+    updatedAtIso: nowIso,
+  };
+  await reviewRef.set(payload, { merge: true });
+
+  const summary = await listProductReviews(db, { productId, uid });
+  await productRef.update({
+    ratingAverage: summary.averageRating,
+    reviewCount: summary.reviewCount,
+    updatedAt: FieldValue.serverTimestamp(),
+  }).catch(() => {});
+
+  return {
+    review: summary.myReview,
+    ...summary,
+  };
+}

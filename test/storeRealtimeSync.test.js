@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import express from 'express';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
+import { receiveImage } from '../utils/imageUploadMiddleware.js';
 import {
   cancelCustomerOrder,
   createOrder,
   ensureOrderProfileAndAddress,
+  listProductReviews,
+  submitProductReview,
 } from '../functions/shop.js';
 import {
   StoreRealtimeHub,
@@ -29,6 +33,8 @@ const {
   getAdminDashboard,
   listAdminNotifications,
   listAdminOrders,
+  listAdminProducts,
+  saveAdminProduct,
   setAdminInventory,
 } = await import('../functions/admin.js');
 hooks.deregister();
@@ -544,5 +550,344 @@ test('deducts purchased quantity from stock and notifies Admin Panel when a prod
     else process.env.EXPECTED_SUPER_ADMIN_UID = prevExpUid;
     if (prevExpEmail === undefined) delete process.env.EXPECTED_SUPER_ADMIN_EMAIL;
     else process.env.EXPECTED_SUPER_ADMIN_EMAIL = prevExpEmail;
+  }
+});
+
+function createQueryableMockDb(initialStore = {}) {
+  const store = {
+    products: new Map(),
+    categories: new Map(),
+    orders: new Map(),
+    profiles: new Map(),
+    productReviews: new Map(),
+    adminAudit: new Map(),
+    adminNotifications: new Map(),
+    ...initialStore,
+  };
+  let seq = 0;
+  let ts = 1_765_000_000_000;
+
+  const resolveSentinels = obj => {
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v && typeof v === 'object' && v.constructor?.name === 'ServerTimestampTransform') {
+        const currentTs = ++ts;
+        out[k] = { toMillis: () => currentTs, toDate: () => new Date(currentTs) };
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
+  const applyPatch = (colMap, docId, patch, merge = true) => {
+    const resolved = resolveSentinels(patch);
+    const prev = merge ? (colMap.get(docId) ?? {}) : {};
+    colMap.set(docId, { ...prev, ...resolved });
+  };
+
+  const makeSnap = (colName, id, data) => ({
+    id,
+    exists: Boolean(data),
+    data: () => data,
+    get: key => (data ? data[key] : undefined),
+    ref: { _col: colName, _id: id },
+  });
+
+  const makeQuery = (colName, filters = []) => ({
+    where(field, op, value) {
+      return makeQuery(colName, [...filters, { field, op, value }]);
+    },
+    orderBy() { return this; },
+    limit() { return this; },
+    async get() {
+      const colMap = store[colName] ?? new Map();
+      const matched = [...colMap.entries()].filter(([, doc]) =>
+        filters.every(f => (f.op === '==' ? doc?.[f.field] === f.value : true)),
+      );
+      return {
+        docs: matched.map(([docId, val]) => makeSnap(colName, docId, val)),
+      };
+    },
+  });
+
+  const db = {
+    store,
+    collection(colName) {
+      if (!store[colName]) store[colName] = new Map();
+      return {
+        ...makeQuery(colName),
+        doc(id = `auto-${++seq}`) {
+          return {
+            id,
+            _col: colName,
+            _id: id,
+            async get() {
+              return makeSnap(colName, id, store[colName].get(id));
+            },
+            async set(val, opts) {
+              applyPatch(store[colName], id, val, Boolean(opts?.merge));
+            },
+            async update(patch) {
+              applyPatch(store[colName], id, patch, true);
+            },
+          };
+        },
+      };
+    },
+    batch() {
+      const ops = [];
+      return {
+        create(ref, data) {
+          ops.push(() => applyPatch(store[ref._col], ref._id, data, false));
+        },
+        set(ref, data, opts) {
+          ops.push(() => applyPatch(store[ref._col], ref._id, data, Boolean(opts?.merge)));
+        },
+        update(ref, patch) {
+          ops.push(() => applyPatch(store[ref._col], ref._id, patch, true));
+        },
+        async commit() {
+          for (const op of ops) op();
+        },
+      };
+    },
+  };
+  return db;
+}
+
+test('saveAdminProduct persists normalized ingredients and preserves them when omitted on edit', async () => {
+  const db = createQueryableMockDb();
+  const prevUid = process.env.AUTHORIZED_ADMIN_UID;
+  const prevEmail = process.env.AUTHORIZED_ADMIN_EMAIL;
+  const prevExpUid = process.env.EXPECTED_SUPER_ADMIN_UID;
+  const prevExpEmail = process.env.EXPECTED_SUPER_ADMIN_EMAIL;
+  process.env.AUTHORIZED_ADMIN_UID = 'S2N5V8qR2mX4tK9pL1zC3wY7hJ62';
+  process.env.AUTHORIZED_ADMIN_EMAIL = 'admin@aromaglowv.in';
+  process.env.EXPECTED_SUPER_ADMIN_UID = 'S2N5V8qR2mX4tK9pL1zC3wY7hJ62';
+  process.env.EXPECTED_SUPER_ADMIN_EMAIL = 'admin@aromaglowv.in';
+
+  try {
+    const adminAuth = {
+      uid: process.env.AUTHORIZED_ADMIN_UID,
+      token: { email: process.env.AUTHORIZED_ADMIN_EMAIL, email_verified: true, admin: true },
+    };
+
+    const created = await saveAdminProduct(db, {
+      auth: adminAuth,
+      data: {
+        name: 'Saffron Glow Serum',
+        description: 'Brightening daily drops.',
+        pricePaise: 44900,
+        weightGrams: 30,
+        stock: 10,
+        active: true,
+        categoryId: null,
+        ingredients: ' Saffron Extract, Niacinamide\nsaffron extract; Vitamin C ',
+      },
+    });
+
+    const listAfterCreate = await listAdminProducts(db, { auth: adminAuth, data: {} });
+    assert.equal(listAfterCreate.data.length, 1);
+    assert.deepEqual(listAfterCreate.data[0].ingredients, [
+      'Saffron Extract',
+      'Niacinamide',
+      'Vitamin C',
+    ]);
+
+    // Updating price without supplying ingredients keeps existing ingredients intact.
+    await saveAdminProduct(db, {
+      auth: adminAuth,
+      data: {
+        id: created.id,
+        name: 'Saffron Glow Serum',
+        description: 'Brightening daily drops.',
+        pricePaise: 49900,
+        weightGrams: 30,
+        stock: 10,
+        active: true,
+        categoryId: null,
+      },
+    });
+
+    const listAfterEdit = await listAdminProducts(db, { auth: adminAuth, data: {} });
+    assert.equal(listAfterEdit.data.length, 1);
+    assert.deepEqual(listAfterEdit.data[0].ingredients, [
+      'Saffron Extract',
+      'Niacinamide',
+      'Vitamin C',
+    ]);
+
+    // Public storefront catalog snapshot includes ingredients too.
+    const catalog = await fetchPublicCatalogSnapshot(db);
+    assert.deepEqual(catalog.products[0].ingredients, [
+      'Saffron Extract',
+      'Niacinamide',
+      'Vitamin C',
+    ]);
+  } finally {
+    if (prevUid === undefined) delete process.env.AUTHORIZED_ADMIN_UID;
+    else process.env.AUTHORIZED_ADMIN_UID = prevUid;
+    if (prevEmail === undefined) delete process.env.AUTHORIZED_ADMIN_EMAIL;
+    else process.env.AUTHORIZED_ADMIN_EMAIL = prevEmail;
+    if (prevExpUid === undefined) delete process.env.EXPECTED_SUPER_ADMIN_UID;
+    else process.env.EXPECTED_SUPER_ADMIN_UID = prevExpUid;
+    if (prevExpEmail === undefined) delete process.env.EXPECTED_SUPER_ADMIN_EMAIL;
+    else process.env.EXPECTED_SUPER_ADMIN_EMAIL = prevExpEmail;
+  }
+});
+
+test('only verified buyers can submit reviews and saved reviews display to other users', async () => {
+  const db = createQueryableMockDb({
+    products: new Map([
+      [
+        'prod-serum',
+        {
+          name: 'Vita Glow Radiance Cream',
+          active: true,
+          pricePaise: 35900,
+          stock: 15,
+          ingredients: ['Vitamin C', 'Niacinamide'],
+        },
+      ],
+    ]),
+    profiles: new Map([
+      ['buyer-1', { name: 'Ananya Sharma' }],
+      ['nonbuyer-1', { name: 'Rohan Kumar' }],
+    ]),
+    orders: new Map([
+      [
+        'ord-unpaid-cf',
+        {
+          customerId: 'unpaid-cf-user',
+          orderNumber: 'ORD-CF-01',
+          paymentMethod: 'cashfree',
+          paymentStatus: 'pending',
+          status: 'placed',
+          items: [{ productId: 'prod-serum', quantity: 1 }],
+        },
+      ],
+      [
+        'ord-cancelled',
+        {
+          customerId: 'cancelled-user',
+          orderNumber: 'ORD-CAN-01',
+          paymentMethod: 'cod',
+          paymentStatus: 'pending',
+          status: 'cancelled',
+          items: [{ productId: 'prod-serum', quantity: 1 }],
+        },
+      ],
+      [
+        'ord-valid-buyer',
+        {
+          customerId: 'buyer-1',
+          orderNumber: 'ORD-AG-101',
+          paymentMethod: 'cashfree',
+          paymentStatus: 'paid',
+          status: 'delivered',
+          items: [{ productId: 'prod-serum', quantity: 1 }],
+        },
+      ],
+    ]),
+  });
+
+  // Non-buyer, cancelled buyer, and unpaid Cashfree buyer are blocked.
+  for (const uid of ['nonbuyer-1', 'cancelled-user', 'unpaid-cf-user']) {
+    const view = await listProductReviews(db, { productId: 'prod-serum', uid });
+    assert.equal(view.canReview, false);
+    await assert.rejects(
+      () =>
+        submitProductReview(db, {
+          auth: { uid, token: {} },
+          data: {
+            productId: 'prod-serum',
+            rating: 5,
+            comment: 'Tried to review without valid purchase.',
+          },
+        }),
+      err => err?.code === 'permission-denied',
+    );
+  }
+
+  // Verified buyer can check eligibility, post a review, and update it cleanly.
+  const buyerViewBefore = await listProductReviews(db, {
+    productId: 'prod-serum',
+    uid: 'buyer-1',
+  });
+  assert.equal(buyerViewBefore.canReview, true);
+
+  const submitted = await submitProductReview(db, {
+    auth: { uid: 'buyer-1', token: {} },
+    data: {
+      productId: 'prod-serum',
+      rating: 5,
+      comment: 'Absorbs super fast and gave noticeable glow in two weeks.',
+    },
+  });
+  assert.equal(submitted.reviewCount, 1);
+  assert.equal(submitted.averageRating, 5);
+  assert.equal(submitted.review.authorName, 'Ananya Sharma');
+  assert.equal(submitted.review.verifiedPurchase, true);
+  assert.equal(db.store.products.get('prod-serum').ratingAverage, 5);
+  assert.equal(db.store.products.get('prod-serum').reviewCount, 1);
+
+  // Updating the same buyer review updates the existing review rather than duplicating.
+  const updated = await submitProductReview(db, {
+    auth: { uid: 'buyer-1', token: {} },
+    data: {
+      productId: 'prod-serum',
+      rating: 4,
+      comment: 'Great glow and gentle daily texture.',
+    },
+  });
+  assert.equal(updated.reviewCount, 1);
+  assert.equal(updated.averageRating, 4);
+  assert.equal(updated.review.comment, 'Great glow and gentle daily texture.');
+
+  // Another user and an unauthenticated visitor can both read the saved review, without canReview.
+  const otherUserView = await listProductReviews(db, {
+    productId: 'prod-serum',
+    uid: 'nonbuyer-1',
+  });
+  assert.equal(otherUserView.canReview, false);
+  assert.equal(otherUserView.reviews.length, 1);
+  assert.equal(otherUserView.reviews[0].authorName, 'Ananya Sharma');
+  assert.equal(otherUserView.reviews[0].comment, 'Great glow and gentle daily texture.');
+
+  const guestView = await listProductReviews(db, { productId: 'prod-serum' });
+  assert.equal(guestView.canReview, false);
+  assert.equal(guestView.reviews.length, 1);
+  assert.equal(guestView.averageRating, 4);
+});
+
+test('receiveImage allows JSON saveAdminProduct requests and multipart payloads with long ingredients', async () => {
+  const app = express();
+  app.use(express.json({ limit: '16kb', strict: true }));
+  app.post('/save', receiveImage(), (req, res) => {
+    const raw = typeof req.body?.payload === 'string' ? JSON.parse(req.body.payload) : req.body;
+    res.json({ ingredients: raw?.ingredients ?? [] });
+  });
+
+  const server = app.listen(0);
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const jsonRes = await fetch(`${baseUrl}/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Test Cream', ingredients: ['Niacinamide', 'Ceramides'] }),
+    });
+    assert.equal(jsonRes.status, 200);
+    assert.deepEqual((await jsonRes.json()).ingredients, ['Niacinamide', 'Ceramides']);
+
+    const form = new FormData();
+    const longList = Array.from({ length: 40 }, (_, i) => `Botanical Extract ${i + 1} `.repeat(3).trim());
+    form.append('payload', JSON.stringify({ name: 'Test Serum', ingredients: longList }));
+    const mpRes = await fetch(`${baseUrl}/save`, { method: 'POST', body: form });
+    assert.equal(mpRes.status, 200);
+    assert.equal((await mpRes.json()).ingredients.length, 40);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
   }
 });

@@ -25,6 +25,25 @@ export function requireAuthenticatedUser(auth = getAuth()) {
   };
 }
 
+export function optionalAuthenticatedUser(auth = getAuth()) {
+  return async function optionalAuthenticate(request, _response, next) {
+    const authorization = request.get('authorization') ?? '';
+    const match = /^Bearer\s+([^\s]+)$/i.exec(authorization);
+    if (!match) {
+      next();
+      return;
+    }
+
+    try {
+      const token = await auth.verifyIdToken(match[1], true);
+      request.authenticatedUser = { uid: token.uid, token };
+    } catch {
+      // Allow unauthenticated reads even if a stale client token was sent.
+    }
+    next();
+  };
+}
+
 export function requireSuperAdmin(request, _response, next) {
   const allowedUid = process.env.AUTHORIZED_ADMIN_UID?.trim();
   const allowedEmail = process.env.AUTHORIZED_ADMIN_EMAIL?.trim().toLowerCase();

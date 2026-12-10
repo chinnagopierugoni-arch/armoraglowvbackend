@@ -13,6 +13,7 @@ import customerRoutes from './routes/customerRoutes.js';
 import enquiryRoutes from './routes/enquiryRoutes.js';
 import orderRoutes from './routes/orderRoutes.js';
 import paymentRoutes from './routes/paymentRoutes.js';
+import productRoutes from './routes/productRoutes.js';
 
 import {
   ApiError,
@@ -233,6 +234,7 @@ app.get('/api/products', publicApiLimit, async (_request, response) => {
   }
 });
 
+app.use('/api/products', publicApiLimit, productRoutes);
 app.use('/api/enquiries', publicApiLimit, enquiryRoutes);
 app.use('/api/customers', publicApiLimit, customerRoutes);
 app.use('/api/orders', customerApiLimit, orderRoutes);

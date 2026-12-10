@@ -4,7 +4,7 @@ import { ApiError } from '../middleware/errorHandler.js';
 export function receiveImage(maxBytes = 5 * 1024 * 1024) {
   const upload = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: maxBytes, files: 1, fields: 1, fieldSize: 16 * 1024, parts: 2 },
+    limits: { fileSize: maxBytes, files: 1, fields: 1, fieldSize: 64 * 1024, parts: 2 },
   });
   return function receive(request, response, next) {
   upload.single('image')(request, response, error => {
