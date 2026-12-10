@@ -155,6 +155,21 @@ export class StoreRealtimeHub {
     return () => this.emitter.off('admin:update', listener);
   }
 
+  subscribeCustomerOrders(uid, listener) {
+    if (typeof uid !== 'string' || !uid.trim()) return () => {};
+    const channel = `customer:orders:${uid}`;
+    this.emitter.on(channel, listener);
+    return () => this.emitter.off(channel, listener);
+  }
+
+  notifyCustomerOrdersChanged(uid, meta = {}) {
+    if (typeof uid !== 'string' || !uid.trim()) return;
+    this.emitter.emit(`customer:orders:${uid}`, {
+      ...meta,
+      updatedAtMs: Date.now(),
+    });
+  }
+
   getCachedCatalog() {
     return this._cachedCatalog;
   }
@@ -240,12 +255,22 @@ export class StoreRealtimeHub {
         const unsubOrders = db
           .collection('orders')
           .orderBy('createdAt', 'desc')
-          .limit(25)
+          .limit(50)
           .onSnapshot(
-            () => {
+            snapshot => {
               if (firstOrders) {
                 firstOrders = false;
                 return;
+              }
+              const customerIds = new Set();
+              if (typeof snapshot.docChanges === 'function') {
+                for (const change of snapshot.docChanges()) {
+                  const cid = change.doc?.data?.()?.customerId;
+                  if (typeof cid === 'string' && cid) customerIds.add(cid);
+                }
+              }
+              for (const cid of customerIds) {
+                this.notifyCustomerOrdersChanged(cid);
               }
               this.notifyOrdersChanged();
             },

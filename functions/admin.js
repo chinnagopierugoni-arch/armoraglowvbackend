@@ -145,12 +145,17 @@ function adminOrderData(snapshot) {
   return {
     ...orderSummary(snapshot),
     paymentVerified: data.paymentVerified === true,
+    subtotalPaise: Number.isSafeInteger(data.subtotalPaise) ? data.subtotalPaise : null,
+    convenienceFeePaise: Number.isSafeInteger(data.convenienceFeePaise) ? data.convenienceFeePaise : 0,
     customerId: data.customerId ?? '',
     shippingAddress: data.shippingAddress ?? {},
     customerSnapshot: data.customerSnapshot ?? null,
     items: Array.isArray(data.items) ? data.items : [],
     tracking: data.tracking ?? null,
     history: Array.isArray(data.history) ? data.history : [],
+    cancellationReason: data.cancellationReason ?? null,
+    refundStatus: data.refundStatus ?? null,
+    returnRequest: data.returnRequest ?? null,
   };
 }
 

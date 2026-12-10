@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { timingSafeEqual } from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase.js';
+import { storeRealtimeHub } from '../services/storeRealtimeSync.js';
 
 
 const router = Router();
@@ -92,6 +93,12 @@ router.post('/shipment-status', async (request, response, next) => {
         updatedAt: FieldValue.serverTimestamp(),
       });
     });
+
+    const matchedCid = matches.docs[0].get('customerId');
+    storeRealtimeHub.notifyOrdersChanged({ orderId: orderRef.id });
+    if (matchedCid) {
+      storeRealtimeHub.notifyCustomerOrdersChanged(matchedCid, { orderId: orderRef.id });
+    }
 
     response.status(200).json({
       success: true,

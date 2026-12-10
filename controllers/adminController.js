@@ -122,7 +122,14 @@ export async function runAdminOperation(request, response, next) {
       storeRealtimeHub.notifyCatalogChanged(db);
     }
     if (ORDER_MUTATING_OPS.has(operationName)) {
-      storeRealtimeHub.notifyOrdersChanged({ orderId: request.body?.orderId });
+      const orderId = request.body?.orderId ?? data?.orderId;
+      storeRealtimeHub.notifyOrdersChanged({ orderId });
+      if (typeof orderId === 'string' && orderId) {
+        db.collection('orders').doc(orderId).get().then(snap => {
+          const cid = snap.exists ? snap.get('customerId') : null;
+          if (cid) storeRealtimeHub.notifyCustomerOrdersChanged(cid, { orderId });
+        }).catch(() => {});
+      }
     }
     response.json({ success: true, data });
   } catch (error) {

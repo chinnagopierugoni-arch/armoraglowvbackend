@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createOrder, updateOrderStatus } from './shop.js';
+import {
+  cancelCustomerOrder,
+  createOrder,
+  requestCustomerOrderReturn,
+  updateOrderStatus,
+} from './shop.js';
 
 test('creates a COD order without requiring Cashfree credentials', async () => {
   let createdOrder;
@@ -230,4 +235,86 @@ test('preserves existing Shiprocket tracking when marking an order shipped', asy
       else process.env[key] = value;
     }
   }
+});
+
+test('customer can cancel a pending or packed order before shipping and restores stock', async () => {
+  const orderId = 'b'.repeat(64);
+  const productUpdates = [];
+  const orderData = {
+    customerId: 'cust-1',
+    status: 'packed',
+    paymentStatus: 'paid',
+    paymentMethod: 'cashfree',
+    items: [{ productId: 'prod-1', quantity: 2 }],
+    history: [],
+  };
+  const db = {
+    collection: name => ({
+      doc: id => ({ _col: name, _id: id }),
+    }),
+    runTransaction: async cb => cb({
+      get: async () => ({
+        exists: true,
+        get: k => orderData[k],
+      }),
+      update: (ref, patch) => {
+        if (ref._col === 'products') {
+          productUpdates.push({ id: ref._id, patch });
+        } else {
+          Object.assign(orderData, patch);
+        }
+      },
+    }),
+  };
+
+  const res = await cancelCustomerOrder(db, {
+    auth: { uid: 'cust-1', token: { email: 'c@example.com' } },
+    data: { orderId, reason: 'Ordered wrong item' },
+  });
+
+  assert.equal(res.status, 'cancelled');
+  assert.equal(orderData.status, 'cancelled');
+  assert.equal(orderData.cancellationReason, 'Ordered wrong item');
+  assert.equal(orderData.refundStatus, 'pending');
+  assert.equal(productUpdates.length, 1);
+  assert.equal(productUpdates[0].id, 'prod-1');
+});
+
+test('customer can request return on a delivered order and cannot cancel after shipped', async () => {
+  const orderId = 'c'.repeat(64);
+  const orderData = {
+    customerId: 'cust-2',
+    status: 'shipped',
+    items: [{ productId: 'prod-2', quantity: 1 }],
+  };
+  const db = {
+    collection: name => ({
+      doc: id => ({ _col: name, _id: id }),
+    }),
+    runTransaction: async cb => cb({
+      get: async () => ({
+        exists: true,
+        get: k => orderData[k],
+      }),
+      update: (_ref, patch) => Object.assign(orderData, patch),
+    }),
+  };
+
+  await assert.rejects(
+    cancelCustomerOrder(db, {
+      auth: { uid: 'cust-2', token: {} },
+      data: { orderId, reason: 'Late' },
+    }),
+    err => err.code === 'failed-precondition',
+  );
+
+  orderData.status = 'delivered';
+  const ret = await requestCustomerOrderReturn(db, {
+    auth: { uid: 'cust-2', token: {} },
+    data: { orderId, reason: 'Seal broken on arrival' },
+  });
+  assert.equal(ret.status, 'return_requested');
+  assert.equal(orderData.status, 'return_requested');
+  assert.equal(orderData.returnRequest.reason, 'Seal broken on arrival');
+  assert.equal(orderData.returnRequest.status, 'pending');
 });

@@ -1,5 +1,10 @@
 import { Router } from 'express';
-import { createOrder } from '../functions/shop.js';
+import {
+  cancelCustomerOrder,
+  createOrder,
+  ensureOrderProfileAndAddress,
+  requestCustomerOrderReturn,
+} from '../functions/shop.js';
 import { db } from '../config/firebase.js';
 import { ApiError } from '../middleware/errorHandler.js';
 import { requireAuthenticatedUser } from '../middleware/auth.js';
@@ -9,32 +14,107 @@ import {
   getCashfreeConfig,
   verifyAndMarkCashfreeOrderPaid,
 } from '../services/cashfree.js';
-import { storeRealtimeHub } from '../services/storeRealtimeSync.js';
+import {
+  serializeFirestoreValue,
+  storeRealtimeHub,
+} from '../services/storeRealtimeSync.js';
 
 const router = Router();
 router.use(requireAuthenticatedUser());
 
+function serializeOrderDoc(snapshot) {
+  const { signature: _signature, ...raw } = snapshot.data() ?? {};
+  const serialized = serializeFirestoreValue(raw);
+  return {
+    id: snapshot.id,
+    ...serialized,
+    createdAt: snapshot.get('createdAt')?.toDate?.().toISOString() ?? serialized.createdAt ?? null,
+    history: Array.isArray(serialized.history) ? serialized.history : [],
+  };
+}
+
+async function fetchCustomerOrdersList(uid) {
+  const snap = await db
+    .collection('orders')
+    .where('customerId', '==', uid)
+    .limit(50)
+    .get();
+  const orders = snap.docs
+    .map(doc => ({
+      order: serializeOrderDoc(doc),
+      _createdMs: doc.get('createdAt')?.toMillis?.() ?? 0,
+    }))
+    .sort((a, b) => b._createdMs - a._createdMs)
+    .map(entry => entry.order);
+
+  // Backfill product imageUrl for delivery items when an older order didn't snapshot it.
+  const missingImgProductIds = [
+    ...new Set(
+      orders.flatMap(o =>
+        (Array.isArray(o.items) ? o.items : [])
+          .filter(i => !i?.imageUrl && typeof i?.productId === 'string' && i.productId)
+          .map(i => i.productId),
+      ),
+    ),
+  ];
+  if (missingImgProductIds.length) {
+    const prodSnaps = await Promise.all(
+      missingImgProductIds.slice(0, 30).map(id => db.collection('products').doc(id).get().catch(() => null)),
+    );
+    const imgMap = new Map();
+    for (const p of prodSnaps) {
+      if (p?.exists && typeof p.get('imageUrl') === 'string') {
+        imgMap.set(p.id, p.get('imageUrl'));
+      }
+    }
+    for (const o of orders) {
+      if (Array.isArray(o.items)) {
+        o.items = o.items.map(i =>
+          !i?.imageUrl && imgMap.has(i?.productId) ? { ...i, imageUrl: imgMap.get(i.productId) } : i,
+        );
+      }
+    }
+  }
+  return orders;
+}
+
+router.get('/stream', async (request, response) => {
+  const uid = request.authenticatedUser.uid;
+  storeRealtimeHub.startWatchers(db);
+  response.set({
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  response.flushHeaders?.();
+
+  const pushOrders = async () => {
+    try {
+      const orders = await fetchCustomerOrdersList(uid);
+      response.write(`event: orders\ndata: ${JSON.stringify({ orders, updatedAtMs: Date.now() })}\n\n`);
+    } catch {}
+  };
+
+  await pushOrders();
+  const unsubscribe = storeRealtimeHub.subscribeCustomerOrders(uid, () => {
+    void pushOrders();
+  });
+  const ping = setInterval(() => {
+    response.write(': ping\n\n');
+  }, 25_000);
+
+  request.on('close', () => {
+    clearInterval(ping);
+    unsubscribe();
+    response.end();
+  });
+});
+
 router.get('/', async (request, response, next) => {
   try {
-    const snap = await db
-      .collection('orders')
-      .where('customerId', '==', request.authenticatedUser.uid)
-      .limit(50)
-      .get();
-    const list = snap.docs
-      .map(doc => {
-        const { signature: _signature, ...order } = doc.data() ?? {};
-        const createdMs = order.createdAt?.toMillis?.() ?? 0;
-        return {
-          id: doc.id,
-          ...order,
-          createdAt: order.createdAt?.toDate?.().toISOString() ?? null,
-          _createdMs: createdMs,
-          history: Array.isArray(order.history) ? order.history : [],
-        };
-      })
-      .sort((a, b) => b._createdMs - a._createdMs)
-      .map(({ _createdMs, ...rest }) => rest);
+    const list = await fetchCustomerOrdersList(request.authenticatedUser.uid);
+    response.set('Cache-Control', 'no-store');
     response.json({ success: true, data: list });
   } catch (error) {
     next(error);
@@ -53,8 +133,11 @@ router.post('/', async (request, response, next) => {
       uid: request.authenticatedUser.uid,
       token: request.authenticatedUser.token,
     };
+    await ensureOrderProfileAndAddress(db, auth, data);
     const created = await createOrder(db, { auth, data });
     storeRealtimeHub.notifyOrdersChanged({ orderNumber: created.orderNumber });
+    storeRealtimeHub.notifyCustomerOrdersChanged(auth.uid, { orderId: created.orderId });
+    storeRealtimeHub.notifyCatalogChanged(db);
     const snapshot = await db.collection('orders').doc(created.orderId).get();
     if (!snapshot.exists || snapshot.get('customerId') !== auth.uid) {
       throw new ApiError(500, 'The order could not be retrieved after checkout.');
@@ -141,8 +224,46 @@ router.get('/payment-status/:orderNumber', async (request, response, next) => {
     const paymentStatus = await verifyAndMarkCashfreeOrderPaid(db, snapshot, getCashfreeConfig());
     if (paymentStatus === 'paid') {
       storeRealtimeHub.notifyOrdersChanged({ orderNumber });
+      storeRealtimeHub.notifyCustomerOrdersChanged(request.authenticatedUser.uid, { orderNumber });
     }
     response.json({ success: true, data: { orderNumber, paymentStatus } });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/:orderId/cancel', async (request, response, next) => {
+  try {
+    const uid = request.authenticatedUser.uid;
+    const { orderId } = request.params;
+    const reason = request.body?.reason ?? 'Cancelled by customer';
+    await cancelCustomerOrder(db, {
+      auth: { uid, token: request.authenticatedUser.token },
+      data: { orderId, reason },
+    });
+    const updated = await db.collection('orders').doc(orderId).get();
+    storeRealtimeHub.notifyOrdersChanged({ orderId, action: 'cancelled' });
+    storeRealtimeHub.notifyCustomerOrdersChanged(uid, { orderId, action: 'cancelled' });
+    storeRealtimeHub.notifyCatalogChanged(db);
+    response.json({ success: true, data: serializeOrderDoc(updated) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/:orderId/return', async (request, response, next) => {
+  try {
+    const uid = request.authenticatedUser.uid;
+    const { orderId } = request.params;
+    const reason = request.body?.reason;
+    await requestCustomerOrderReturn(db, {
+      auth: { uid, token: request.authenticatedUser.token },
+      data: { orderId, reason },
+    });
+    const updated = await db.collection('orders').doc(orderId).get();
+    storeRealtimeHub.notifyOrdersChanged({ orderId, action: 'return_requested' });
+    storeRealtimeHub.notifyCustomerOrdersChanged(uid, { orderId, action: 'return_requested' });
+    response.json({ success: true, data: serializeOrderDoc(updated) });
   } catch (error) {
     next(error);
   }
@@ -154,15 +275,9 @@ router.get('/:orderId', async (request, response, next) => {
     if (!snapshot.exists || snapshot.get('customerId') !== request.authenticatedUser.uid) {
       throw new ApiError(404, 'Order not found.');
     }
-    const { signature: _signature, ...order } = snapshot.data();
     response.json({
       success: true,
-      data: {
-        id: snapshot.id,
-        ...order,
-        createdAt: order.createdAt?.toDate?.().toISOString() ?? null,
-        history: Array.isArray(order.history) ? order.history : [],
-      },
+      data: serializeOrderDoc(snapshot),
     });
   } catch (error) {
     next(error);

@@ -8,6 +8,95 @@ const uuidPattern = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const COD_CONVENIENCE_FEE_PAISE = 600;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+function safeOptionalText(value, max) {
+  return typeof value === 'string' ? value.trim().slice(0, max) : '';
+}
+
+export async function ensureOrderProfileAndAddress(db, auth, data) {
+  const uid = auth?.uid;
+  const addressId = data?.addressId;
+  if (!uid || !addressId) return;
+
+  const profRef = db.collection('profiles').doc(uid);
+  const addrRef = profRef.collection('addresses').doc(addressId);
+  const [profSnap, addrSnap] = await Promise.all([profRef.get(), addrRef.get()]);
+
+  if (profSnap.exists && profSnap.get('name') && addrSnap.exists) {
+    return;
+  }
+
+  let synced = null;
+  const email = safeOptionalText(auth.token?.email || data?.profile?.email, 254).toLowerCase();
+  if (email) {
+    const key = createHash('sha256').update(email).digest('hex');
+    const syncSnap = await db.collection('accountSyncStates').doc(key).get().catch(() => null);
+    synced = syncSnap?.exists ? syncSnap.data() : null;
+  }
+
+  if (!profSnap.exists || !profSnap.get('name')) {
+    const incomingProfile = data?.profile && typeof data.profile === 'object' ? data.profile : {};
+    const syncedProfile = synced?.profile && typeof synced.profile === 'object' ? synced.profile : {};
+    const name =
+      safeOptionalText(incomingProfile.name, 120) ||
+      safeOptionalText(syncedProfile.name, 120) ||
+      safeOptionalText(auth.token?.name, 120) ||
+      'AromaGlowv Customer';
+    const phone =
+      safeOptionalText(incomingProfile.phone, 16) ||
+      safeOptionalText(syncedProfile.phone, 16) ||
+      safeOptionalText(data?.address?.phone, 16);
+    await profRef.set(
+      {
+        name,
+        phone,
+        ...(email ? { email } : {}),
+        phoneVerified: true,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  }
+
+  if (!addrSnap.exists) {
+    const candidateFromBody =
+      data?.address && typeof data.address === 'object' && !Array.isArray(data.address)
+        ? data.address
+        : null;
+    const candidateFromSync = Array.isArray(synced?.addresses)
+      ? synced.addresses.find(item => item && item.id === addressId) ?? synced.addresses[0]
+      : null;
+    const src = candidateFromBody || candidateFromSync;
+    if (src && typeof src === 'object') {
+      const city = safeOptionalText(src.city, 120);
+      const district = safeOptionalText(src.district, 120) || city;
+      const addressDoc = {
+        name:
+          safeOptionalText(src.name, 120) ||
+          safeOptionalText(data?.profile?.name, 120) ||
+          'AromaGlowv Customer',
+        phone: safeOptionalText(src.phone, 16).replace(/[ ()-]/g, ''),
+        house: safeOptionalText(src.house, 80),
+        line: safeOptionalText(src.line, 240),
+        area: safeOptionalText(src.area, 120),
+        landmark: safeOptionalText(src.landmark, 120),
+        city,
+        district,
+        state: safeOptionalText(src.state, 120),
+        postal: safeOptionalText(src.postal, 6),
+        country: 'India',
+        label: ['Home', 'Work', 'Other'].includes(src.label) ? src.label : 'Home',
+      };
+      if (addressDoc.house && addressDoc.line && addressDoc.city && addressDoc.state && addressDoc.postal) {
+        const shipRef = profRef.collection('preferences').doc('shipping');
+        await Promise.all([
+          addrRef.set(addressDoc, { merge: true }),
+          shipRef.get().then(s => (s.exists ? null : shipRef.set({ defaultAddressId: addressId }))),
+        ]);
+      }
+    }
+  }
+}
+
 function string(value, max, label, required = true) {
   if (typeof value !== 'string' || value.trim().length > max || (required && !value.trim())) {
     throw new DomainError('invalid-argument', `Check ${label}.`);
@@ -143,7 +232,7 @@ export async function createOrder(db, request) {
 
     const customerSnapshot = {
       name: string(profile.get('name'), 120, 'profile name'),
-      email: string(request.auth.token.email, 254, 'account email'),
+      email: string(request.auth.token?.email || profile.get('email'), 254, 'account email'),
       phone: shippingAddress.phone,
     };
 
@@ -170,6 +259,7 @@ export async function createOrder(db, request) {
         ...line,
         name: item.name,
         unitPricePaise: item.pricePaise,
+        imageUrl: typeof item.imageUrl === 'string' && item.imageUrl.trim() ? item.imageUrl.trim() : null,
         weightGrams:
           Number.isSafeInteger(item.weightGrams) && item.weightGrams > 0
             ? item.weightGrams
@@ -224,7 +314,108 @@ const transitions = new Map([
   ['packed', ['shipped', 'cancelled']],
   ['shipped', ['out_for_delivery']],
   ['out_for_delivery', ['delivered']],
+  ['return_requested', ['returned', 'delivered']],
 ]);
+
+const CUSTOMER_CANCELLABLE_STATUSES = new Set(['pending', 'accepted', 'processing', 'packed']);
+
+export async function cancelCustomerOrder(db, request) {
+  const uid = requireCustomer(request);
+  const { orderId, reason = 'Cancelled by customer' } = request.data ?? {};
+  if (typeof orderId !== 'string' || !/^[a-f0-9]{64}$/.test(orderId)) {
+    throw new DomainError('invalid-argument', 'Invalid order ID.');
+  }
+  const note = string(reason || 'Cancelled by customer', 240, 'cancellation reason');
+  const ref = db.collection('orders').doc(orderId);
+
+  return db.runTransaction(async transaction => {
+    const order = await transaction.get(ref);
+    if (!order.exists || order.get('customerId') !== uid) {
+      throw new DomainError('not-found', 'Order not found.');
+    }
+    const previous = order.get('status');
+    if (previous === 'cancelled') {
+      return { orderId, status: 'cancelled' };
+    }
+    if (!CUSTOMER_CANCELLABLE_STATUSES.has(previous)) {
+      throw new DomainError(
+        'failed-precondition',
+        'Orders that have already shipped or been delivered cannot be cancelled. You can request a return after delivery.',
+      );
+    }
+
+    const items = Array.isArray(order.get('items')) ? order.get('items') : [];
+    for (const item of items) {
+      if (item?.productId && Number.isInteger(item.quantity) && item.quantity > 0) {
+        transaction.update(db.collection('products').doc(item.productId), {
+          stock: FieldValue.increment(item.quantity),
+        });
+      }
+    }
+
+    transaction.update(ref, {
+      status: 'cancelled',
+      cancelledBy: uid,
+      cancelledAt: FieldValue.serverTimestamp(),
+      cancellationReason: note,
+      ...(order.get('paymentStatus') === 'paid' ? { refundStatus: 'pending' } : {}),
+      history: FieldValue.arrayUnion({
+        previous,
+        status: 'cancelled',
+        at: new Date().toISOString(),
+        note,
+      }),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return { orderId, status: 'cancelled' };
+  });
+}
+
+export async function requestCustomerOrderReturn(db, request) {
+  const uid = requireCustomer(request);
+  const { orderId, reason } = request.data ?? {};
+  if (typeof orderId !== 'string' || !/^[a-f0-9]{64}$/.test(orderId)) {
+    throw new DomainError('invalid-argument', 'Invalid order ID.');
+  }
+  const note = string(reason, 240, 'return reason');
+  const ref = db.collection('orders').doc(orderId);
+
+  return db.runTransaction(async transaction => {
+    const order = await transaction.get(ref);
+    if (!order.exists || order.get('customerId') !== uid) {
+      throw new DomainError('not-found', 'Order not found.');
+    }
+    const previous = order.get('status');
+    if (previous === 'return_requested') {
+      return { orderId, status: 'return_requested' };
+    }
+    if (previous !== 'delivered') {
+      throw new DomainError(
+        'failed-precondition',
+        'Returns can only be requested once the order has been delivered.',
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    transaction.update(ref, {
+      status: 'return_requested',
+      returnRequest: {
+        reason: note,
+        requestedAt: nowIso,
+        requestedBy: uid,
+        status: 'pending',
+      },
+      history: FieldValue.arrayUnion({
+        previous,
+        status: 'return_requested',
+        at: nowIso,
+        note,
+      }),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return { orderId, status: 'return_requested' };
+  });
+}
 
 export async function updateOrderStatus(db, request, fixedStatus) {
   const uid = requireAdministrator(request);
@@ -234,7 +425,8 @@ export async function updateOrderStatus(db, request, fixedStatus) {
     throw new DomainError('invalid-argument', 'Invalid order.');
   }
   const release = status === 'rejected' || status === 'cancelled';
-  const note = string(reason, 240, 'order remarks', release);
+  const approveReturn = status === 'returned';
+  const note = string(reason, 240, 'order remarks', release || approveReturn);
   const shipment = status === 'shipped' ? {
     courier: string(tracking?.courier, 120, 'courier'),
     number: string(tracking?.number, 120, 'tracking number'),
@@ -258,14 +450,29 @@ export async function updateOrderStatus(db, request, fixedStatus) {
     if (release && order.get('paymentStatus') !== 'pending') {
       throw new DomainError('failed-precondition', 'Paid orders require the refund workflow.');
     }
-    if (release) for (const item of order.get('items')) {
+    if (release || approveReturn) for (const item of order.get('items')) {
       transaction.update(db.collection('products').doc(item.productId), { stock: FieldValue.increment(item.quantity) });
     }
+    const existingReturn = order.get('returnRequest');
+    const returnPatch = previous === 'return_requested'
+      ? {
+          returnRequest: {
+            ...(existingReturn && typeof existingReturn === 'object' ? existingReturn : {}),
+            status: approveReturn ? 'approved' : 'rejected',
+            reviewedAt: new Date().toISOString(),
+            reviewedBy: uid,
+            adminNote: note,
+          },
+          ...(approveReturn && order.get('paymentStatus') === 'paid' ? { refundStatus: 'pending' } : {}),
+        }
+      : {};
     transaction.update(ref, {
       status,
+      ...returnPatch,
       history: FieldValue.arrayUnion({ previous, status, at: new Date().toISOString(), note }),
       ...(shipment ? { tracking: { ...existingTracking, ...shipment } } : {}),
       ...(status === 'accepted' ? { acceptedBy: uid, acceptedAt: FieldValue.serverTimestamp() } : {}),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     transaction.create(db.collection('adminAudit').doc(), {
       action: 'order.status_changed', uid, orderId, previous, status, note,
