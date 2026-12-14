@@ -117,7 +117,6 @@ router.get('/cashfree/return', (request, response) => {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <meta http-equiv="refresh" content="1;url=${customSchemeUrl}" />
   <title>AromaGlowv • Return to App</title>
   <script defer src="/pay/cashfree-return.js"></script>
   <style>

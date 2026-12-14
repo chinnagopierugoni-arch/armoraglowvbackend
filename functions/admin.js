@@ -119,6 +119,12 @@ function productData(snapshot) {
     id: snapshot.id,
     name: data.name ?? '',
     description: data.description ?? '',
+    howToUse:
+      typeof data.howToUse === 'string'
+        ? data.howToUse
+        : typeof data.directions === 'string'
+          ? data.directions
+          : '',
     ingredients: normalizeIngredients(data.ingredients),
     pricePaise: Number.isSafeInteger(data.pricePaise) ? data.pricePaise : 0,
     stock: Number.isInteger(data.stock) ? data.stock : 0,
@@ -465,6 +471,23 @@ export async function saveAdminProduct(db, request) {
   const hasIngredientsField = input.ingredients !== undefined;
   const ingredients = hasIngredientsField ? normalizeIngredients(input.ingredients) : undefined;
 
+  if (input.howToUse !== undefined && typeof input.howToUse !== 'string') {
+    throw new DomainError(
+      'invalid-argument',
+      'Check the how to use instructions.'
+    );
+  }
+
+  if (typeof input.howToUse === 'string' && input.howToUse.length > 3000) {
+    throw new DomainError(
+      'invalid-argument',
+      'How to use instructions must be 3,000 characters or fewer.'
+    );
+  }
+
+  const hasHowToUseField = input.howToUse !== undefined;
+  const howToUse = hasHowToUseField ? input.howToUse.trim() : undefined;
+
   const product = {
     name: text(input.name, 120, 'product name'),
     description:
@@ -582,6 +605,11 @@ export async function saveAdminProduct(db, request) {
     ref,
     {
       ...product,
+      ...(hasHowToUseField
+        ? { howToUse, directions: howToUse }
+        : current
+          ? {}
+          : { howToUse: '', directions: '' }),
       ...(hasIngredientsField
         ? { ingredients }
         : current

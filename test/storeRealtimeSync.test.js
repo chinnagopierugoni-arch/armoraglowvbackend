@@ -656,7 +656,7 @@ function createQueryableMockDb(initialStore = {}) {
   return db;
 }
 
-test('saveAdminProduct persists normalized ingredients and preserves them when omitted on edit', async () => {
+test('saveAdminProduct persists normalized ingredients and howToUse, preserving both when omitted on edit', async () => {
   const db = createQueryableMockDb();
   const prevUid = process.env.AUTHORIZED_ADMIN_UID;
   const prevEmail = process.env.AUTHORIZED_ADMIN_EMAIL;
@@ -684,6 +684,7 @@ test('saveAdminProduct persists normalized ingredients and preserves them when o
         active: true,
         categoryId: null,
         ingredients: ' Saffron Extract, Niacinamide\nsaffron extract; Vitamin C ',
+        howToUse: '  Apply 2-3 drops gently morning and night.  ',
       },
     });
 
@@ -694,8 +695,9 @@ test('saveAdminProduct persists normalized ingredients and preserves them when o
       'Niacinamide',
       'Vitamin C',
     ]);
+    assert.equal(listAfterCreate.data[0].howToUse, 'Apply 2-3 drops gently morning and night.');
 
-    // Updating price without supplying ingredients keeps existing ingredients intact.
+    // Updating price without supplying ingredients or howToUse keeps existing values intact.
     await saveAdminProduct(db, {
       auth: adminAuth,
       data: {
@@ -717,14 +719,17 @@ test('saveAdminProduct persists normalized ingredients and preserves them when o
       'Niacinamide',
       'Vitamin C',
     ]);
+    assert.equal(listAfterEdit.data[0].howToUse, 'Apply 2-3 drops gently morning and night.');
 
-    // Public storefront catalog snapshot includes ingredients too.
+    // Public storefront catalog snapshot includes ingredients and howToUse/directions too.
     const catalog = await fetchPublicCatalogSnapshot(db);
     assert.deepEqual(catalog.products[0].ingredients, [
       'Saffron Extract',
       'Niacinamide',
       'Vitamin C',
     ]);
+    assert.equal(catalog.products[0].howToUse, 'Apply 2-3 drops gently morning and night.');
+    assert.equal(catalog.products[0].directions, 'Apply 2-3 drops gently morning and night.');
   } finally {
     if (prevUid === undefined) delete process.env.AUTHORIZED_ADMIN_UID;
     else process.env.AUTHORIZED_ADMIN_UID = prevUid;
