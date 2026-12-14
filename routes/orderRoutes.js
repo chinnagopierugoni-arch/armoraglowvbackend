@@ -24,6 +24,10 @@ import {
 const router = Router();
 router.use(requireAuthenticatedUser());
 
+function isConfirmedOrderData(data) {
+  return !(data?.paymentMethod === 'cashfree' && data?.paymentStatus !== 'paid');
+}
+
 function serializeOrderDoc(snapshot) {
   const { signature: _signature, ...raw } = snapshot.data() ?? {};
   const serialized = serializeFirestoreValue(raw);
@@ -42,6 +46,7 @@ async function fetchCustomerOrdersList(uid) {
     .limit(50)
     .get();
   const orders = snap.docs
+    .filter(doc => isConfirmedOrderData(doc.data()))
     .map(doc => ({
       order: serializeOrderDoc(doc),
       _createdMs: doc.get('createdAt')?.toMillis?.() ?? 0,
@@ -137,14 +142,16 @@ router.post('/', async (request, response, next) => {
     };
     await ensureOrderProfileAndAddress(db, auth, data);
     const created = await createOrder(db, { auth, data });
-    storeRealtimeHub.notifyOrdersChanged({ orderNumber: created.orderNumber });
-    storeRealtimeHub.notifyCustomerOrdersChanged(auth.uid, { orderId: created.orderId });
-    storeRealtimeHub.notifyCatalogChanged(db);
-    if (created.outOfStockProducts?.length) {
-      storeRealtimeHub.notifyOutOfStock({
-        orderNumber: created.orderNumber,
-        products: created.outOfStockProducts,
-      });
+    if (data.paymentMethod !== 'cashfree') {
+      storeRealtimeHub.notifyOrdersChanged({ orderNumber: created.orderNumber });
+      storeRealtimeHub.notifyCustomerOrdersChanged(auth.uid, { orderId: created.orderId });
+      storeRealtimeHub.notifyCatalogChanged(db);
+      if (created.outOfStockProducts?.length) {
+        storeRealtimeHub.notifyOutOfStock({
+          orderNumber: created.orderNumber,
+          products: created.outOfStockProducts,
+        });
+      }
     }
     const snapshot = await db.collection('orders').doc(created.orderId).get();
     if (!snapshot.exists || snapshot.get('customerId') !== auth.uid) {
@@ -229,10 +236,15 @@ router.get('/payment-status/:orderNumber', async (request, response, next) => {
     if (!snapshot || snapshot.get('customerId') !== request.authenticatedUser.uid) {
       throw new ApiError(404, 'Order not found.');
     }
+    const wasAlreadyPaid = snapshot.get('paymentStatus') === 'paid';
     const paymentStatus = await verifyAndMarkCashfreeOrderPaid(db, snapshot, getCashfreeConfig());
     if (paymentStatus === 'paid') {
       storeRealtimeHub.notifyOrdersChanged({ orderNumber });
       storeRealtimeHub.notifyCustomerOrdersChanged(request.authenticatedUser.uid, { orderNumber });
+      if (!wasAlreadyPaid) {
+        storeRealtimeHub.notifyCatalogChanged(db);
+        storeRealtimeHub.notifyNotificationsChanged({ orderNumber, action: 'payment_confirmed' });
+      }
     }
     response.json({ success: true, data: { orderNumber, paymentStatus } });
   } catch (error) {
@@ -339,7 +351,7 @@ router.post('/:orderId/return', async (request, response, next) => {
 router.get('/:orderId', async (request, response, next) => {
   try {
     const snapshot = await db.collection('orders').doc(request.params.orderId).get();
-    if (!snapshot.exists || snapshot.get('customerId') !== request.authenticatedUser.uid) {
+    if (!snapshot.exists || snapshot.get('customerId') !== request.authenticatedUser.uid || !isConfirmedOrderData(snapshot.data())) {
       throw new ApiError(404, 'Order not found.');
     }
     response.json({

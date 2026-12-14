@@ -10,11 +10,13 @@ router.post('/cashfree/webhook', async (request, response, next) => {
   try {
     if (!Buffer.isBuffer(request.body)) throw new ApiError(400, 'Expected a raw Cashfree webhook body.');
     const outcome = await handleCashfreeWebhook(db, getCashfreeConfig(), request.headers, request.body);
-    storeRealtimeHub.notifyOrdersChanged();
     if (outcome?.customerId) {
+      storeRealtimeHub.notifyOrdersChanged({ orderNumber: outcome.orderNumber });
       storeRealtimeHub.notifyCustomerOrdersChanged(outcome.customerId, {
         orderNumber: outcome.orderNumber,
       });
+      storeRealtimeHub.notifyCatalogChanged(db);
+      storeRealtimeHub.notifyNotificationsChanged({ orderNumber: outcome.orderNumber });
     }
     response.status(200).json({ success: true });
   } catch (error) {

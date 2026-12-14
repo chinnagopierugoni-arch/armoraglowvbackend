@@ -167,6 +167,10 @@ function customerRecordData(snapshot) {
   };
 }
 
+function isConfirmedAdminOrder(data) {
+  return !(data?.paymentMethod === 'cashfree' && data?.paymentStatus !== 'paid');
+}
+
 function adminOrderData(snapshot) {
   const data = snapshot.data();
   return {
@@ -220,6 +224,7 @@ export async function getAdminDashboard(db, request) {
     recentEnquiries,
     lowStock,
     outOfStockAlerts,
+    cashfreeOrdersSnap,
   ] = await Promise.all([
     products.count().get(),
     products.where('active', '==', true).count().get(),
@@ -233,7 +238,7 @@ export async function getAdminDashboard(db, request) {
       .where('paymentVerified', '==', true)
       .aggregate({ totalPaise: AggregateField.sum('totalPaise') })
       .get(),
-    orders.orderBy('createdAt', 'desc').limit(8).get(),
+    orders.orderBy('createdAt', 'desc').limit(20).get(),
     enquiries.orderBy('createdAt', 'desc').limit(8).get(),
     products
       .where('active', '==', true)
@@ -242,6 +247,7 @@ export async function getAdminDashboard(db, request) {
       .limit(8)
       .get(),
     products.where('stock', '<=', 0).limit(50).get().catch(() => ({ docs: [] })),
+    orders.where('paymentMethod', '==', 'cashfree').limit(200).get().catch(() => ({ docs: [] })),
   ]);
 
   const outOfStockCount = outOfStockAlerts.docs.filter(doc => {
@@ -249,16 +255,28 @@ export async function getAdminDashboard(db, request) {
     return Number.isInteger(s) && s <= 0;
   }).length;
 
+  const unpaidCashfreeDocs = cashfreeOrdersSnap.docs.filter(doc => {
+    const data = doc.data();
+    return data?.paymentMethod === 'cashfree' && data?.paymentStatus !== 'paid';
+  });
+  const unpaidCashfreeCount = unpaidCashfreeDocs.length;
+  const unpaidPendingCashfreeCount = unpaidCashfreeDocs.filter(
+    doc => doc.data()?.status === 'pending',
+  ).length;
+
   return {
     totalProducts: productCount.data().count,
     activeProducts: activeProductCount.data().count,
-    totalOrders: orderCount.data().count,
-    pendingOrders: pendingOrderCount.data().count,
+    totalOrders: Math.max(0, orderCount.data().count - unpaidCashfreeCount),
+    pendingOrders: Math.max(0, pendingOrderCount.data().count - unpaidPendingCashfreeCount),
     totalCustomers:
       profileCount.data().count + customerSubmissionCount.data().count,
     totalEnquiries: enquiryCount.data().count,
     paidRevenuePaise: revenue.data().totalPaise ?? 0,
-    recentOrders: recentOrders.docs.map(orderSummary),
+    recentOrders: recentOrders.docs
+      .filter(doc => isConfirmedAdminOrder(doc.data()))
+      .slice(0, 8)
+      .map(orderSummary),
     recentEnquiries: recentEnquiries.docs.map(enquiryData),
     lowStockProducts: lowStock.docs.map(productData),
     lowStockThreshold,
@@ -1236,7 +1254,7 @@ export async function listAdminPayments(db, request) {
     .get();
 
   return {
-    data: snapshot.docs.map(orderSummary),
+    data: snapshot.docs.filter(doc => isConfirmedAdminOrder(doc.data())).map(orderSummary),
     limit: 100,
     source: 'orders',
   };
@@ -1251,7 +1269,9 @@ export async function listAdminOrders(db, request) {
     .limit(50)
     .get();
 
-  const orders = snapshot.docs.map(adminOrderData);
+  const orders = snapshot.docs
+    .filter(doc => isConfirmedAdminOrder(doc.data()))
+    .map(adminOrderData);
 
   const productIds = [
     ...new Set(

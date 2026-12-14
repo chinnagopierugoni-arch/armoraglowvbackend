@@ -174,9 +174,77 @@ async function markOrderPaid(db, orderSnapshot, orderNumber, totalPaise) {
     if (!current.exists || current.get('orderNumber') !== orderNumber ||
         current.get('totalPaise') !== totalPaise) return false;
     if (current.get('paymentStatus') === 'paid') return true;
+
+    const rawItems = typeof current.data === 'function' ? current.data()?.items : current.get('items');
+    const validItems = Array.isArray(rawItems)
+      ? rawItems.filter(item => item?.productId && Number.isInteger(item.quantity) && item.quantity > 0)
+      : [];
+    const needsStockDeduction =
+      current.get('paymentMethod') === 'cashfree' &&
+      current.get('stockDeducted') === false &&
+      validItems.length > 0 &&
+      typeof db?.collection === 'function';
+
+    let productSnaps = [];
+    let notifSnaps = [];
+    if (needsStockDeduction) {
+      const productRefs = validItems.map(item => db.collection('products').doc(item.productId));
+      const notifRefs = validItems.map(item =>
+        db.collection('adminNotifications').doc(`out_of_stock_${item.productId}`),
+      );
+      productSnaps = await Promise.all(productRefs.map(r => transaction.get(r)));
+      notifSnaps = await Promise.all(notifRefs.map(r => transaction.get(r)));
+    }
+
+    if (needsStockDeduction) {
+      const customerName =
+        (typeof current.data === 'function' ? current.data()?.customerSnapshot?.name : current.get('customerSnapshot')?.name) ??
+        'Customer';
+      for (const [idx, item] of validItems.entries()) {
+        const prodSnap = productSnaps[idx];
+        if (!prodSnap?.exists) continue;
+        const currentStock = Number.isInteger(prodSnap.get('stock')) ? prodSnap.get('stock') : 0;
+        const remainingStock = Math.max(0, currentStock - item.quantity);
+        transaction.update(prodSnap.ref, {
+          stock: remainingStock,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        if (remainingStock <= 0) {
+          const notifSnap = notifSnaps[idx];
+          const notifRef = notifSnap?.ref ?? db.collection('adminNotifications').doc(`out_of_stock_${prodSnap.id}`);
+          const productName = item.name || prodSnap.get('name') || 'Product';
+          const alertDoc = {
+            type: 'out_of_stock',
+            severity: 'critical',
+            productId: prodSnap.id,
+            productName,
+            stock: remainingStock,
+            purchasedQuantity: item.quantity,
+            orderId: current.id ?? orderSnapshot.id ?? orderNumber,
+            orderNumber,
+            customerName,
+            message: `${productName} is now out of stock (0 left after order ${orderNumber}).`,
+            resolved: false,
+            acknowledged: false,
+            triggeredAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          };
+          if (notifSnap?.exists) {
+            transaction.update(notifRef, alertDoc);
+          } else if (typeof transaction.create === 'function') {
+            transaction.create(notifRef, alertDoc);
+          } else if (typeof transaction.set === 'function') {
+            transaction.set(notifRef, alertDoc);
+          }
+        }
+      }
+    }
+
     transaction.update(ref, {
       paymentStatus: 'paid',
       paymentVerified: true,
+      ...(needsStockDeduction ? { stockDeducted: true } : {}),
       paidAt: FieldValue.serverTimestamp(),
     });
     return true;

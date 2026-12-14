@@ -10,6 +10,7 @@ import {
   listProductReviews,
   submitProductReview,
 } from '../functions/shop.js';
+import { verifyAndMarkCashfreeOrderPaid } from '../services/cashfree.js';
 import {
   StoreRealtimeHub,
   fetchPublicCatalogSnapshot,
@@ -600,6 +601,21 @@ function createQueryableMockDb(initialStore = {}) {
     },
     orderBy() { return this; },
     limit() { return this; },
+    count() {
+      return {
+        async get() {
+          const snap = await makeQuery(colName, filters).get();
+          return { data: () => ({ count: snap.docs.length }) };
+        },
+      };
+    },
+    aggregate() {
+      return {
+        async get() {
+          return { data: () => ({ totalPaise: 0 }) };
+        },
+      };
+    },
     async get() {
       const colMap = store[colName] ?? new Map();
       const matched = [...colMap.entries()].filter(([, doc]) =>
@@ -894,5 +910,177 @@ test('receiveImage allows JSON saveAdminProduct requests and multipart payloads 
     assert.equal((await mpRes.json()).ingredients.length, 40);
   } finally {
     await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('cashfree orders stay hidden and do not deduct stock until payment succeeds', async () => {
+  const db = createQueryableMockDb({
+    products: new Map([
+      ['prod-sun', { name: 'Glowv Sunscreen', active: true, pricePaise: 39900, stock: 2 }],
+    ]),
+    profiles: new Map([
+      ['cust-cf-1', { name: 'Neha Rao', email: 'neha@example.com', phone: '9876543210' }],
+    ]),
+    profiles_sub_addresses: new Map([
+      [
+        'addr-cf-1',
+        {
+          name: 'Neha Rao',
+          phone: '9876543210',
+          house: '42',
+          line: 'Jubilee Hills',
+          area: '',
+          landmark: '',
+          city: 'Hyderabad',
+          district: 'Hyderabad',
+          state: 'Telangana',
+          postal: '500033',
+          country: 'India',
+        },
+      ],
+    ]),
+  });
+
+  // Add transactional & count/aggregate support onto the mock DB for order lifecycle assertions.
+  const origCollection = db.collection.bind(db);
+  db.collection = colName => {
+    const col = origCollection(colName);
+    const origDoc = col.doc.bind(col);
+    col.doc = id => {
+      const ref = origDoc(id);
+      if (colName === 'profiles' && id === 'cust-cf-1') {
+        ref.collection = subName => db.collection(`profiles_sub_${subName}`);
+      }
+      return ref;
+    };
+    return col;
+  };
+  db.runTransaction = async cb =>
+    cb({
+      async get(ref) {
+        return typeof ref.get === 'function'
+          ? ref.get()
+          : db.collection(ref._col).doc(ref._id).get();
+      },
+      async getAll(...refs) {
+        return Promise.all(
+          refs.map(r => (typeof r.get === 'function' ? r.get() : db.collection(r._col).doc(r._id).get())),
+        );
+      },
+      create(ref, data) {
+        const prevMap = db.store[ref._col] ?? new Map();
+        db.store[ref._col] = prevMap;
+        prevMap.set(ref._id, {
+          ...data,
+          createdAt: { toMillis: () => 1_765_000_000_000, toDate: () => new Date(1_765_000_000_000) },
+        });
+      },
+      update(ref, patch) {
+        const colMap = db.store[ref._col];
+        const prev = colMap.get(ref._id) ?? {};
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(patch)) {
+          if (v && typeof v === 'object' && 'operand' in v && typeof v.operand === 'number') {
+            next[k] = (next[k] ?? 0) + v.operand;
+          } else {
+            next[k] = v;
+          }
+        }
+        colMap.set(ref._id, next);
+      },
+    });
+
+  const customerAuth = { uid: 'cust-cf-1', token: { email: 'neha@example.com' } };
+  const created = await createOrder(db, {
+    auth: customerAuth,
+    data: {
+      requestId: '77777777-7777-4777-8777-777777777777',
+      addressId: 'addr-cf-1',
+      paymentMethod: 'cashfree',
+      items: [{ productId: 'prod-sun', quantity: 2 }],
+    },
+  });
+
+  // Unpaid Cashfree session must NOT deduct stock or raise out-of-stock alerts yet.
+  assert.equal(db.store.products.get('prod-sun').stock, 2);
+  assert.equal(db.store.adminNotifications.size, 0);
+  assert.equal(db.store.orders.get(created.orderId).paymentStatus, 'pending');
+  assert.equal(db.store.orders.get(created.orderId).stockDeducted, false);
+
+  const prevUid = process.env.AUTHORIZED_ADMIN_UID;
+  const prevEmail = process.env.AUTHORIZED_ADMIN_EMAIL;
+  const prevExpUid = process.env.EXPECTED_SUPER_ADMIN_UID;
+  const prevExpEmail = process.env.EXPECTED_SUPER_ADMIN_EMAIL;
+  process.env.AUTHORIZED_ADMIN_UID = 'S2N5V8qR2mX4tK9pL1zC3wY7hJ62';
+  process.env.AUTHORIZED_ADMIN_EMAIL = 'admin@aromaglowv.in';
+  process.env.EXPECTED_SUPER_ADMIN_UID = 'S2N5V8qR2mX4tK9pL1zC3wY7hJ62';
+  process.env.EXPECTED_SUPER_ADMIN_EMAIL = 'admin@aromaglowv.in';
+
+  try {
+    const adminReq = {
+      auth: {
+        uid: process.env.AUTHORIZED_ADMIN_UID,
+        token: { email: process.env.AUTHORIZED_ADMIN_EMAIL, email_verified: true, admin: true },
+      },
+      data: {},
+    };
+
+    // Unpaid Cashfree session is hidden from Admin Orders & Dashboard totals.
+    assert.equal((await listAdminOrders(db, adminReq)).length, 0);
+    const dashUnpaid = await getAdminDashboard(db, adminReq);
+    assert.equal(dashUnpaid.totalOrders, 0);
+    assert.equal(dashUnpaid.recentOrders.length, 0);
+
+    // Gateway still pending -> remains hidden and stock untouched.
+    const orderSnap = await db.collection('orders').doc(created.orderId).get();
+    const pendingRes = await verifyAndMarkCashfreeOrderPaid(
+      db,
+      orderSnap,
+      { baseUrl: 'https://sandbox.cashfree.com/pg', appId: 'a', secretKey: 's' },
+      async () => ({
+        ok: true,
+        json: async () => ({
+          order_id: created.orderNumber,
+          order_amount: 798,
+          order_currency: 'INR',
+          order_status: 'ACTIVE',
+        }),
+      }),
+    );
+    assert.equal(pendingRes, 'pending');
+    assert.equal(db.store.products.get('prod-sun').stock, 2);
+    assert.equal((await listAdminOrders(db, adminReq)).length, 0);
+
+    // Gateway confirms PAID -> marks paid, deducts stock, notifies out-of-stock, and shows in Admin Orders!
+    const paidRes = await verifyAndMarkCashfreeOrderPaid(
+      db,
+      orderSnap,
+      { baseUrl: 'https://sandbox.cashfree.com/pg', appId: 'a', secretKey: 's' },
+      async () => ({
+        ok: true,
+        json: async () => ({
+          order_id: created.orderNumber,
+          order_amount: 798,
+          order_currency: 'INR',
+          order_status: 'PAID',
+        }),
+      }),
+    );
+    assert.equal(paidRes, 'paid');
+    assert.equal(db.store.products.get('prod-sun').stock, 0);
+    assert.equal(db.store.adminNotifications.size, 1);
+    assert.equal((await listAdminOrders(db, adminReq)).length, 1);
+    const dashPaid = await getAdminDashboard(db, adminReq);
+    assert.equal(dashPaid.totalOrders, 1);
+    assert.equal(dashPaid.recentOrders.length, 1);
+  } finally {
+    if (prevUid === undefined) delete process.env.AUTHORIZED_ADMIN_UID;
+    else process.env.AUTHORIZED_ADMIN_UID = prevUid;
+    if (prevEmail === undefined) delete process.env.AUTHORIZED_ADMIN_EMAIL;
+    else process.env.AUTHORIZED_ADMIN_EMAIL = prevEmail;
+    if (prevExpUid === undefined) delete process.env.EXPECTED_SUPER_ADMIN_UID;
+    else process.env.EXPECTED_SUPER_ADMIN_UID = prevExpUid;
+    if (prevExpEmail === undefined) delete process.env.EXPECTED_SUPER_ADMIN_EMAIL;
+    else process.env.EXPECTED_SUPER_ADMIN_EMAIL = prevExpEmail;
   }
 });

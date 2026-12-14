@@ -279,16 +279,26 @@ export class StoreRealtimeHub {
                 return;
               }
               const customerIds = new Set();
+              let hasVisibleOrderChange = false;
               if (typeof snapshot.docChanges === 'function') {
                 for (const change of snapshot.docChanges()) {
-                  const cid = change.doc?.data?.()?.customerId;
+                  const docData = change.doc?.data?.();
+                  if (docData?.paymentMethod === 'cashfree' && docData?.paymentStatus !== 'paid') {
+                    continue;
+                  }
+                  hasVisibleOrderChange = true;
+                  const cid = docData?.customerId;
                   if (typeof cid === 'string' && cid) customerIds.add(cid);
                 }
+              } else {
+                hasVisibleOrderChange = true;
               }
               for (const cid of customerIds) {
                 this.notifyCustomerOrdersChanged(cid);
               }
-              this.notifyOrdersChanged();
+              if (hasVisibleOrderChange) {
+                this.notifyOrdersChanged();
+              }
             },
             () => {
               this._scheduleRewatch();
